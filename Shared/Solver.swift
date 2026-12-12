@@ -18,10 +18,11 @@ struct SolveResult {
 }
 
 enum SolverError: LocalizedError {
-    case noKey, http(Int, String), badReply, limit(Double), allBusy, offline(String)
+    case noKey, noVision, http(Int, String), badReply, limit(Double), allBusy, offline(String)
     var errorDescription: String? {
         switch self {
         case .noKey: return "Нет ни одного ИИ: вставьте ключ или включите «ИИ без ключа»"
+        case .noVision: return "Чтобы читать экран, нужен ключ Groq, Gemini, Pollinations или токен LLM7 (Настройки)"
         case .http(let c, let m): return "ИИ: ошибка \(c) \(m)"
         case .badReply: return "ИИ ответил не по формату"
         case .limit(let w): return "Лимит ИИ, повтор через \(Int(w)) с"
@@ -201,7 +202,7 @@ final class Solver {
             ("px:", has(s.pollinationsKey), "нет ключа"),
             ("an:", has(s.claudeKey), "нет ключа (платный)"),
             ("or:", has(s.openRouterKey), "нет ключа"),
-            ("l7:", s.keyless || has(s.llm7Key), "нет токена"),
+            ("l7:", has(s.llm7Key), "нет токена"),
             ("pl:", s.keyless, "выключено"),
         ]
         let f = DateFormatter(); f.dateFormat = "HH:mm"
@@ -318,7 +319,7 @@ final class Solver {
 
     /// LLM7: бесплатный токен с token.llm7.io (без него с 2026 г. многие модели отвечают 401). Список моделей меняется.
     private func llm7Models(vision: Bool) async -> [String] {
-        guard s.keyless || l7Key != "unused" else { return [] }
+        guard l7Key != "unused" else { return [] }   // без токена LLM7 отвечает 401
         var ids: [String] = []
         if let d = Self.cached("l7") as? [[String: Any]] {
             ids = Self.l7ids(d, vision: vision)
@@ -643,6 +644,7 @@ final class Solver {
 
     func run(jpegBase64: String) async throws -> SolveResult {
         guard s.hasSolver else { throw SolverError.noKey }
+        guard s.hasVision else { throw SolverError.noVision }
         deadline = Date().addingTimeInterval(120)                // дольше двух минут не ждём
         let (first, fields, diff) = try await read(jpegBase64: jpegBase64)
         var r = first
