@@ -29,6 +29,7 @@ enum Notifier {
 
     static func post(_ url: URL, _ json: [String: Any]) async {
         var req = URLRequest(url: url)
+        req.timeoutInterval = 12          // без VPN Telegram может не открываться — не держим ответ
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: json)

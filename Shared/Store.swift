@@ -59,7 +59,8 @@ enum Shared {
 struct Settings: Codable, Equatable {
     var groqKey = ""
     var openRouterKey = ""
-    var keyless = true          // Pollinations: GPT без ключа как запасной вариант
+    var geminiKey = ""          // Google AI Studio — бесплатный ключ
+    var keyless = true          // LLM7 и Pollinations: ИИ без ключа как запасной вариант
     var tgToken = ""
     var tgChat = ""
     var ntfyTopic = ""
@@ -75,6 +76,7 @@ struct Settings: Codable, Equatable {
         let c = try d.container(keyedBy: CodingKeys.self)
         groqKey = (try? c.decode(String.self, forKey: .groqKey)) ?? ""
         openRouterKey = (try? c.decode(String.self, forKey: .openRouterKey)) ?? ""
+        geminiKey = (try? c.decode(String.self, forKey: .geminiKey)) ?? ""
         keyless = (try? c.decode(Bool.self, forKey: .keyless)) ?? true
         tgToken = (try? c.decode(String.self, forKey: .tgToken)) ?? ""
         tgChat = (try? c.decode(String.self, forKey: .tgChat)) ?? ""
@@ -86,7 +88,11 @@ struct Settings: Codable, Equatable {
     }
 
     /// Есть ли хоть один ИИ, которым можно решать.
-    var hasSolver: Bool { !groqKey.trimmingCharacters(in: .whitespaces).isEmpty || !openRouterKey.isEmpty || keyless }
+    var hasSolver: Bool {
+        let t = CharacterSet.whitespacesAndNewlines
+        return !groqKey.trimmingCharacters(in: t).isEmpty || !openRouterKey.trimmingCharacters(in: t).isEmpty
+            || !geminiKey.trimmingCharacters(in: t).isEmpty || keyless
+    }
     var isEmpty: Bool { self == Settings() }
 
     static func load() -> Settings {
