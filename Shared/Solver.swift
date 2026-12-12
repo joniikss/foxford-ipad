@@ -14,7 +14,7 @@ struct SolveResult {
 }
 
 enum SolverError: LocalizedError {
-    case noKey, http(Int, String), badReply, limit(Double), allBusy
+    case noKey, http(Int, String), badReply, limit(Double), allBusy, offline(String)
     var errorDescription: String? {
         switch self {
         case .noKey: return "Нет ни одного ИИ: вставьте ключ Groq или включите «GPT без ключа»"
@@ -22,13 +22,19 @@ enum SolverError: LocalizedError {
         case .badReply: return "ИИ ответил не по формату"
         case .limit(let w): return "Лимит ИИ, повтор через \(Int(w)) с"
         case .allBusy: return "Все ИИ сейчас заняты или на лимите — попробую снова"
+        case .offline(let p): return "\(p) не отвечает (нет интернета или нужен VPN)"
         }
     }
 }
 
 final class Solver {
     let s: Settings
+    /// Что сейчас делает решатель — показывается в статусе приложения.
+    var progress: ((String) -> Void)?
+    private var deadline = Date.distantFuture
     init(settings: Settings) { s = settings }
+    private func step(_ t: String) { progress?(t) }
+    private var timeLeft: Double { deadline.timeIntervalSinceNow }
     private var groqKey: String { s.groqKey.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var orKey: String { s.openRouterKey.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -47,7 +53,9 @@ final class Solver {
     // MARK: сеть
     private let session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
-        c.timeoutIntervalForRequest = 90
+        c.timeoutIntervalForRequest = 30
+        c.timeoutIntervalForResource = 45
+        c.waitsForConnectivity = false
         return URLSession(configuration: c)
     }()
     private var limitedUntil: [String: Date] = [:]
@@ -56,6 +64,17 @@ final class Solver {
     private func blocked(_ m: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
         return (limitedUntil[m] ?? .distantPast) > Date()
+    }
+    private static func providerName(_ m: String) -> String {
+        m.hasPrefix("gq:") ? "Groq" : m.hasPrefix("or:") ? "OpenRouter" : "GPT без ключа"
+    }
+    /// Сеть до провайдера не работает — не тратим время на остальные его модели.
+    private func blockProvider(_ prefix: String, for s: Double) {
+        lock.lock(); limitedUntil[prefix] = Date().addingTimeInterval(s); lock.unlock()
+    }
+    private func providerBlocked(_ m: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return (limitedUntil[String(m.prefix(3))] ?? .distantPast) > Date()
     }
     private func block(_ m: String, for s: Double) {
         lock.lock(); limitedUntil[m] = Date().addingTimeInterval(s); lock.unlock()
@@ -107,7 +126,7 @@ final class Solver {
             body["response_format"] = ["type": "json_object"]
             if name.contains("qwen3") {
                 body["reasoning_format"] = "hidden"
-                body["reasoning_effort"] = effort ?? "none"
+                body["reasoning_effort"] = (effort ?? "none") == "none" ? "none" : "default"   // qwen3 знает только none/default
             } else if name.contains("gpt-oss") {
                 body["include_reasoning"] = false
                 body["reasoning_effort"] = effort ?? "medium"
@@ -122,10 +141,20 @@ final class Solver {
             body["referrer"] = "foxford-scanner"
         }
         req.httpMethod = "POST"
+        req.timeoutInterval = max(8, min(maxTokens > 4500 ? 40 : 30, timeLeft))
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("FoxfordScanner/1.1 (iPad)", forHTTPHeaderField: "User-Agent")
+        req.setValue("FoxfordScanner/1.2 (iPad)", forHTTPHeaderField: "User-Agent")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, resp) = try await session.data(for: req)
+        let data: Data, resp: URLResponse
+        do {
+            let r = try await session.data(for: req)
+            data = r.0; resp = r.1
+        } catch let e as URLError {
+            if e.code == .cancelled { throw e }
+            // таймаут, нет сети, сайт заблокирован — этот провайдер пропускаем на 5 минут
+            blockProvider(provider, for: e.code == .timedOut ? 120 : 300)
+            throw SolverError.offline(Self.providerName(model))
+        }
         let http = resp as? HTTPURLResponse
         let code = http?.statusCode ?? 0
         if code == 429 {
@@ -144,12 +173,15 @@ final class Solver {
         return content
     }
 
-    /// Пробует модели по очереди: лимит у одной — сразу следующая; у всех — короткое ожидание.
+    /// Пробует модели по очереди: лимит или сбой у одной — сразу следующая; у всех — короткое ожидание.
     private func callAny(_ models: [String], _ messages: [[String: Any]], effort: String?, maxTokens: Int) async throws -> [String: Any] {
         guard !models.isEmpty else { throw SolverError.noKey }
         var last: Error = SolverError.allBusy
         for round in 0..<3 {
-            for m in models where !blocked(m) {
+            for m in models where !blocked(m) && !providerBlocked(m) {
+                if Task.isCancelled { throw CancellationError() }
+                if timeLeft < 6 { throw last }
+                step("Спрашиваю \(Self.providerName(m))…")
                 do {
                     let txt = try await call(m, messages, effort: effort, maxTokens: maxTokens)
                     if let obj = Self.json(txt) { return obj }
@@ -161,13 +193,16 @@ final class Solver {
                 } catch {
                     last = error
                     if case SolverError.http(let c, _) = error {
-                        if c == 404 { block(m, for: 3600) }                       // модели больше нет
-                        else if [401, 402, 403].contains(c) { block(m, for: 1800) } // ключ/доступ
-                        else if c >= 500 { block(m, for: 60) }
+                        if c == 404 { block(m, for: 3600) }                                  // модели больше нет
+                        else if c == 401 || c == 403 { blockProvider(String(m.prefix(3)), for: 1800) } // ключ/страна
+                        else if c == 402 { block(m, for: 1800) }
+                        else { block(m, for: 45) }
                     }
                 }
             }
-            if round < 2 { try await Task.sleep(nanoseconds: UInt64((round == 0 ? 8 : 20) * 1_000_000_000)) }
+            // ждём только если кто-то из моделей освободится скоро
+            let wait = round == 0 ? 4.0 : 10.0
+            if round < 2, timeLeft > wait + 10 { try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) } else { break }
         }
         throw last
     }
@@ -189,7 +224,8 @@ final class Solver {
             ["role": "system", "content": Self.readPrompt],
             ["role": "user", "content": [["type": "text", "text": "Снимок экрана ученика."],
                                          ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(jpegBase64)"]]]]]
-        let models = await chain(["qwen/qwen3.8-27b", "qwen/qwen3.6-27b", "meta-llama/llama-4-maverick-17b-128e-instruct"], vision: true)
+        let models = await chain(["qwen/qwen3.8-27b"], vision: true)
+        step("Читаю задание…")
         let j = try await callAny(models, msgs, effort: "none", maxTokens: 1500)
         var r = SolveResult(task: (j["task"] as? Bool) ?? false)
         r.subject = j["subject"] as? String ?? ""
@@ -204,42 +240,63 @@ final class Solver {
         let f = fields.enumerated().map { "\($0.offset + 1)) \($0.element)" }.joined(separator: "\n")
         let user = "Предмет: \(r.subject)\nУсловие:\n\(r.statement)\n\nПоля для ответа (\(fields.count)):\n\(f)" + (hint.isEmpty ? "" : "\n\n\(hint)")
         let msgs: [[String: Any]] = [["role": "system", "content": Self.solvePrompt], ["role": "user", "content": user]]
-        guard let j = try? await callAny(models, msgs, effort: effort, maxTokens: effort == "high" ? 6500 : 4000),
+        guard let j = try? await callAny(models, msgs, effort: effort, maxTokens: effort == "high" ? 5000 : 3000),
               let a = j["answers"] as? [Any], a.count == fields.count else { return nil }
         return a.map { "\($0)".trimmingCharacters(in: .whitespacesAndNewlines) }
     }
 
     func run(jpegBase64: String) async throws -> SolveResult {
         guard s.hasSolver else { throw SolverError.noKey }
+        deadline = Date().addingTimeInterval(95)                 // дольше полутора минут не ждём
         let (first, fields, diff) = try await read(jpegBase64: jpegBase64)
         var r = first
         guard r.task else { return r }
-        let effort = diff == "hard" ? "high" : "medium"
+        let effort = diff == "hard" ? "high" : (diff == "easy" ? "low" : "medium")
         let chainA = await chain(["openai/gpt-oss-120b", "qwen/qwen3.8-27b"], vision: false)
-        let chainB = await chain(["openai/gpt-oss-20b", "qwen/qwen3.6-27b", "openai/gpt-oss-120b"], vision: false).reversedKeepingGroqFirst()
-        async let a = solve(r, fields, models: chainA, effort: effort)
-        async let b = solve(r, fields, models: chainB, effort: effort)
-        let (sa, sb) = await (a, b)
+        // второй решатель — только если есть Groq/OpenRouter: «GPT без ключа» даёт 1 запрос в 15 с
+        let onlyKeyless = groqKey.isEmpty && orKey.isEmpty
+        step("Решаю…")
+        if onlyKeyless {
+            guard let x = await solve(r, fields, models: chainA, effort: effort) else { throw SolverError.allBusy }
+            r.answers = x
+            return r
+        }
+        let chainB = await chain(["openai/gpt-oss-20b", "openai/gpt-oss-120b"], vision: false)
+            .filter { !$0.hasPrefix("pl:") }.reversedKeepingGroqFirst()
+
+        // А и Б параллельно; когда один ответил, второго ждём не дольше 15 с
+        var sa: [String]?, sb: [String]?
+        let task = r
+        await withTaskGroup(of: (Int, [String]?).self) { g in
+            g.addTask { (0, await self.solve(task, fields, models: chainA, effort: effort)) }
+            g.addTask { (1, await self.solve(task, fields, models: chainB, effort: effort)) }
+            g.addTask { try? await Task.sleep(nanoseconds: 200_000_000_000); return (9, nil) }   // страховка
+            var firstAt: Date?
+            while let res = await g.next() {
+                let (i, v) = res
+                if i == 0 { sa = v } else if i == 1 { sb = v }
+                if (sa != nil && sb != nil) || i == 9 { break }
+                if v != nil && firstAt == nil {
+                    firstAt = Date()
+                    g.addTask { try? await Task.sleep(nanoseconds: 15_000_000_000); return (8, nil) }
+                }
+                if i == 8 { break }
+            }
+            g.cancelAll()
+        }
         guard sa != nil || sb != nil else { throw SolverError.allBusy }
         guard let x = sa, let y = sb else { r.answers = sa ?? sb!; return r }
         if zip(x, y).allSatisfy({ Self.norm($0) == Self.norm($1) }) { r.answers = x; r.checked = true; return r }
 
+        // разошлись — арбитр, если осталось время
+        guard timeLeft > 20 else { r.answers = x; return r }
+        step("Ответы разошлись — сверяю…")
         let hint = "Другие решатели ответили по-разному:\nА: \(x.joined(separator: " | "))\nБ: \(y.joined(separator: " | "))\nРеши заново с нуля, подставь каждый вариант в условие и выбери верный (или дай свой)."
-        let arb = await chain(["qwen/qwen3.8-27b", "openai/gpt-oss-120b"], vision: false)
+        let arb = await chain(["openai/gpt-oss-120b", "qwen/qwen3.8-27b"], vision: false)
         let z = await solve(r, fields, models: arb, effort: "high", hint: hint)
         var final: [String] = []
-        var unsure: [Int] = []
         for i in 0..<x.count {
-            if Self.norm(x[i]) == Self.norm(y[i]) { final.append(x[i]); continue }
-            if let z, [Self.norm(x[i]), Self.norm(y[i])].contains(Self.norm(z[i])) { final.append(z[i]); continue }
-            final.append(z?[i] ?? x[i]); unsure.append(i)
-        }
-        if !unsure.isEmpty, let z {
-            let hint4 = "Решатели дали три разных ответа:\nА: \(x.joined(separator: " | "))\nБ: \(y.joined(separator: " | "))\nВ: \(z.joined(separator: " | "))\nОчень внимательно реши сам, проверь каждый вариант подстановкой и дай один верный ответ."
-            let c4 = await chain(["openai/gpt-oss-120b", "qwen/qwen3.8-27b"], vision: false)
-            if let d = await solve(r, fields, models: c4, effort: "high", hint: hint4) {
-                for i in unsure { final[i] = d[i] }
-            }
+            if Self.norm(x[i]) == Self.norm(y[i]) { final.append(x[i]) } else { final.append(z?[i] ?? x[i]) }
         }
         r.answers = final
         r.checked = z != nil
