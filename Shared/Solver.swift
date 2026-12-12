@@ -64,7 +64,7 @@ final class Solver {
     """
 
     // MARK: сеть
-    private let session: URLSession = {
+    private static let session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 35
         c.timeoutIntervalForResource = 50
@@ -171,12 +171,11 @@ final class Solver {
     static func refreshAccounts(_ s: Settings, force: Bool = false) async {
         guard dueAccounts(force) else { return }
         let t = CharacterSet.whitespacesAndNewlines
-        let sess = URLSession(configuration: .ephemeral)
         func get(_ url: String, _ key: String) async -> [String: Any]? {
             guard let u = URL(string: url) else { return nil }
             var r = URLRequest(url: u); r.timeoutInterval = 12
             r.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-            guard let res = try? await sess.data(for: r), (res.1 as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+            guard let res = try? await session.data(for: r), (res.1 as? HTTPURLResponse)?.statusCode == 200 else { return nil }
             return (try? JSONSerialization.jsonObject(with: res.0)) as? [String: Any]
         }
         let or = s.openRouterKey.trimmingCharacters(in: t)
@@ -249,13 +248,21 @@ final class Solver {
 
     // MARK: списки бесплатных моделей (кэш на 30 минут)
     private static var cache: [String: (Date, [String: Any])] = [:]
+    private static func cached(_ k: String) -> Any? {
+        lock.lock(); defer { lock.unlock() }
+        guard let c = cache[k], Date().timeIntervalSince(c.0) < 1800 else { return nil }
+        return c.1["d"]
+    }
+    private static func store(_ k: String, _ v: Any) {
+        lock.lock(); cache[k] = (Date(), ["d": v]); lock.unlock()
+    }
 
     private func getJSON(_ url: String, key: String? = nil) async -> Any? {
         guard let u = URL(string: url) else { return nil }
         var req = URLRequest(url: u)
         req.timeoutInterval = 15
         if let key { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
-        guard let r = try? await session.data(for: req) else { return nil }
+        guard let r = try? await Self.session.data(for: req) else { return nil }
         return try? JSONSerialization.jsonObject(with: r.0)
     }
 
@@ -268,10 +275,10 @@ final class Solver {
     private func openRouterModels(vision: Bool) async -> [String] {
         guard !orKey.isEmpty else { return [] }
         let all: [[String: Any]]
-        if let c = Self.cache["or"], Date().timeIntervalSince(c.0) < 1800, let d = c.1["d"] as? [[String: Any]] { all = d }
+        if let d = Self.cached("or") as? [[String: Any]] { all = d }
         else {
             all = ((await getJSON("https://openrouter.ai/api/v1/models")) as? [String: Any])?["data"] as? [[String: Any]] ?? []
-            if !all.isEmpty { Self.cache["or"] = (Date(), ["d": all]) }
+            if !all.isEmpty { Self.store("or", all) }
         }
         let pref = vision ? ["qwen", "gemma", "llama-4", "mistral", "kimi", "glm"]
                           : ["deepseek", "qwen3", "gpt-oss", "kimi", "glm", "llama", "mistral", "gemma"]
@@ -287,11 +294,11 @@ final class Solver {
     private func geminiModel() async -> [String] {
         guard !gemKey.isEmpty else { return [] }
         var ids: [String] = []
-        if let c = Self.cache["gm"], Date().timeIntervalSince(c.0) < 1800, let d = c.1["d"] as? [String] { ids = d }
+        if let d = Self.cached("gm") as? [String] { ids = d }
         else {
             let rows = ((await getJSON("https://generativelanguage.googleapis.com/v1beta/openai/models", key: gemKey)) as? [String: Any])?["data"] as? [[String: Any]] ?? []
             ids = rows.compactMap { ($0["id"] as? String)?.replacingOccurrences(of: "models/", with: "") }
-            if !ids.isEmpty { Self.cache["gm"] = (Date(), ["d": ids]) }
+            if !ids.isEmpty { Self.store("gm", ids) }
         }
         let skip = ["image", "tts", "live", "audio", "embed", "native", "exp"]
         let flash = ids.filter { id in
@@ -312,12 +319,12 @@ final class Solver {
     private func llm7Models(vision: Bool) async -> [String] {
         guard s.keyless else { return [] }
         var ids: [String] = []
-        if let c = Self.cache["l7"], Date().timeIntervalSince(c.0) < 1800, let d = c.1["d"] as? [[String: Any]] {
+        if let d = Self.cached("l7") as? [[String: Any]] {
             ids = Self.l7ids(d, vision: vision)
         } else {
             let j = await getJSON("https://api.llm7.io/v1/models", key: "unused")
             let rows = ((j as? [String: Any])?["data"] as? [[String: Any]]) ?? (j as? [[String: Any]]) ?? []
-            if !rows.isEmpty { Self.cache["l7"] = (Date(), ["d": rows]) }
+            if !rows.isEmpty { Self.store("l7", rows) }
             ids = Self.l7ids(rows, vision: vision)
         }
         if ids.isEmpty { ids = vision ? ["gpt-4.1-nano-2025-04-14"] : ["deepseek-v4-pro", "gpt-oss:120b"] }
@@ -349,7 +356,14 @@ final class Solver {
         }
     }
 
-    private enum Role { case vision, solverA, solverB, arbiter }
+    enum Role { case vision, solverA, solverB, arbiter }
+
+    /// Для автотестов: список моделей роли и один прямой вопрос конкретной модели.
+    func models(_ role: Role) async -> [String] { await chain(role) }
+    func ask(_ model: String, _ prompt: String, deadline sec: Double = 60) async throws -> String {
+        deadline = Date().addingTimeInterval(sec)
+        return try await call(model, [["role": "user", "content": prompt]], effort: nil, maxTokens: 800)
+    }
 
     /// Цепочки: сначала сильные модели, потом запасные. Решатели А и Б начинают с разных семейств.
     private func chain(_ role: Role) async -> [String] {
@@ -446,12 +460,12 @@ final class Solver {
         req.httpMethod = "POST"
         req.timeoutInterval = max(8, min(maxTokens > 4000 ? 45 : 35, timeLeft))
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("FoxfordScanner/1.6 (iPad)", forHTTPHeaderField: "User-Agent")
+        req.setValue("FoxfordScanner/1.7 (iPad)", forHTTPHeaderField: "User-Agent")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let data: Data, resp: URLResponse
         do {
-            let r = try await session.data(for: req)
+            let r = try await Self.session.data(for: req)
             data = r.0; resp = r.1
         } catch let e as URLError {
             if e.code == .cancelled { throw e }

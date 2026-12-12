@@ -33,6 +33,8 @@ final class LinkServer {
     private var listener: NWListener?
     private let q = DispatchQueue(label: "foxford.link")
     var onSettings: ((Settings) -> Void)?
+    /// Приложение опросило трансляцию; fg = оно сейчас открыто на весь экран.
+    var onPoll: ((Bool) -> Void)?
     var snapshot: () -> LocalLink.Snapshot = { .init(status: "", history: [], hasSettings: false) }
 
     func start() {
@@ -87,8 +89,9 @@ final class LinkServer {
         var out = Data("{}".utf8)
         if method == "POST", path == "/settings", let s = try? JSONDecoder().decode(Settings.self, from: body) {
             onSettings?(s)
-        } else if path == "/state", let d = try? JSONEncoder().encode(snapshot()) {
-            out = d
+        } else if path.hasPrefix("/state") {
+            onPoll?(path.contains("fg=1"))
+            if let d = try? JSONEncoder().encode(snapshot()) { out = d }
         }
         var head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
         head += "Content-Length: \(out.count)\r\n\r\n"
@@ -114,8 +117,9 @@ enum LinkClient {
         _ = try? await session.data(for: r)
     }
 
-    static func state() async -> LocalLink.Snapshot? {
-        guard let url = URL(string: base + "/state"),
+    /// fg: приложение сейчас активно и занимает весь экран (тогда трансляция не тратит лимиты на него самого).
+    static func state(fg: Bool) async -> LocalLink.Snapshot? {
+        guard let url = URL(string: base + "/state?fg=" + (fg ? "1" : "0")),
               let res = try? await session.data(from: url) else { return nil }
         return try? JSONDecoder().decode(LocalLink.Snapshot.self, from: res.0)
     }
