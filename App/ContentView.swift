@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import ReplayKit
 
 // MARK: - Общее состояние: связь с трансляцией, статус, журнал
@@ -26,9 +27,20 @@ final class LinkModel: ObservableObject {
         }
     }
 
+    /// Приложение активно и занимает (почти) весь экран. В Split View, Slide Over, Stage Manager рядом с Фоксфордом
+    /// и в фоне — false, и трансляция продолжает разбирать задания.
+    static func fullScreenActive() -> Bool {
+        let app = UIApplication.shared
+        guard app.applicationState == .active else { return false }
+        guard let scene = app.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }) else { return false }
+        let w = scene.coordinateSpace.bounds.size, sc = scene.screen.bounds.size
+        return w.width * w.height >= sc.width * sc.height * 0.8
+    }
+
     func poll() async {
         let s = Settings.load()
-        if let st = await LinkClient.state() {
+        if let st = await LinkClient.state(fg: Self.fullScreenActive()) {
             if !st.hasSettings || tick % 5 == 0 { await LinkClient.push(s) }
             History.merge(st.history)
             if !st.status.isEmpty { History.setStatus(st.status) }
@@ -63,6 +75,7 @@ enum AppTab: Int, CaseIterable {
 
 struct ContentView: View {
     @StateObject private var model = LinkModel()
+    @Environment(\.scenePhase) private var phase
     @State private var tab: AppTab = .scanner
     @Namespace private var ns
 
@@ -85,6 +98,7 @@ struct ContentView: View {
             tabBar
         }
         .preferredColorScheme(.dark)
+        .onChange(of: phase) { _ in Task { await model.poll() } }   // ушли в Фоксфорд — сразу сказать трансляции
     }
 
     private var tabBar: some View {
