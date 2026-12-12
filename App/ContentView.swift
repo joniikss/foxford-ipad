@@ -130,7 +130,7 @@ struct ScannerView: View {
     private var statusColor: Color {
         let st = model.status
         if st.hasPrefix("Ошибка") || st.hasPrefix("Нет ни одного") || st.hasPrefix("ИИ не ответил") { return Theme.red }
-        if ["Разбираю", "Жду настройки", "Читаю", "Спрашиваю", "Решаю", "Ответы разошлись"].contains(where: { st.hasPrefix($0) }) { return Theme.orange }
+        if ["Разбираю", "Жду настройки", "Читаю", "Спрашиваю", "Решаю", "Ответы разошлись", "Открыт Foxford"].contains(where: { st.hasPrefix($0) }) { return Theme.orange }
         return live ? Theme.green : Color.white.opacity(0.4)
     }
 
@@ -143,7 +143,7 @@ struct ScannerView: View {
                     .opacity(appeared ? 1 : 0).scaleEffect(appeared ? 1 : 0.85)
                 statusPill
                 if !settings.hasSolver {
-                    Label("Нет ИИ: вставьте ключ Groq или включите «GPT без ключа» в настройках", systemImage: "exclamationmark.triangle.fill")
+                    Label("Нет ИИ: вставьте ключ Groq или включите «ИИ без ключа» в настройках", systemImage: "exclamationmark.triangle.fill")
                         .font(.callout.weight(.semibold)).foregroundStyle(Theme.orange)
                         .padding(14).glass(18)
                 }
@@ -249,7 +249,7 @@ struct ScannerView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Как пользоваться").font(.headline)
             step("record.circle", Theme.orange, "Нажмите круг и «Начать трансляцию». Придёт уведомление «Сканирование включено».")
-            step("doc.text.magnifyingglass", Theme.violet, "Откройте задание в Фоксфорде и подождите 10–40 секунд. Ход работы виден в статусе.")
+            step("doc.text.magnifyingglass", Theme.violet, "Перейдите в Фоксфорд и откройте задание — пока открыт Foxford Scanner, экран не разбирается. Ответ через 10–60 секунд.")
             step("bell.badge.fill", Theme.pink, "Ответ придёт уведомлением, в Telegram и на iPhone.")
             step("stop.circle", Color(white: 0.45), "Остановить — красный индикатор вверху экрана.")
         }
@@ -352,8 +352,10 @@ struct SettingsView: View {
                 card("Ключ Groq", "brain.head.profile", Theme.orange, footer: "Основной ИИ. Бесплатно на console.groq.com/keys") {
                     field("gsk_…", $s.groqKey, secure: true)
                 }
-                card("Запасные ИИ", "sparkles", Theme.violet, footer: "Включаются сами, когда у Groq лимит. OpenRouter — openrouter.ai/settings/keys") {
-                    Toggle("GPT без ключа (Pollinations)", isOn: $s.keyless)
+                card("Запасные ИИ", "sparkles", Theme.violet,
+                     footer: "Кончился лимит у одного — сам берётся следующий. Ключи бесплатные: Gemini — aistudio.google.com/apikey, OpenRouter — openrouter.ai/settings/keys. Groq и Gemini из России работают только с VPN.") {
+                    Toggle("ИИ без ключа (LLM7, Pollinations)", isOn: $s.keyless)
+                    field("Ключ Gemini (AIza…)", $s.geminiKey, secure: true)
                     field("Ключ OpenRouter (sk-or-…)", $s.openRouterKey, secure: true)
                 }
                 card("Telegram", "paperplane.fill", Color(red: 0.2, green: 0.6, blue: 1), footer: nil) {
