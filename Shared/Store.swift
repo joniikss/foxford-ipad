@@ -62,6 +62,7 @@ struct Settings: Codable, Equatable {
     var geminiKey = ""          // Google AI Studio — бесплатный ключ
     var pollinationsKey = ""    // enter.pollinations.ai — бесплатные ежедневные кредиты на ChatGPT (GPT)
     var claudeKey = ""          // console.anthropic.com — платный, по желанию
+    var llm7Key = ""            // token.llm7.io — бесплатный токен (без него LLM7 теперь отвечает 401)
     var keyless = true          // LLM7 и Pollinations: ИИ без ключа как запасной вариант
     var tgToken = ""
     var tgChat = ""
@@ -81,6 +82,7 @@ struct Settings: Codable, Equatable {
         geminiKey = (try? c.decode(String.self, forKey: .geminiKey)) ?? ""
         pollinationsKey = (try? c.decode(String.self, forKey: .pollinationsKey)) ?? ""
         claudeKey = (try? c.decode(String.self, forKey: .claudeKey)) ?? ""
+        llm7Key = (try? c.decode(String.self, forKey: .llm7Key)) ?? ""
         keyless = (try? c.decode(Bool.self, forKey: .keyless)) ?? true
         tgToken = (try? c.decode(String.self, forKey: .tgToken)) ?? ""
         tgChat = (try? c.decode(String.self, forKey: .tgChat)) ?? ""
@@ -96,7 +98,13 @@ struct Settings: Codable, Equatable {
         let t = CharacterSet.whitespacesAndNewlines
         return !groqKey.trimmingCharacters(in: t).isEmpty || !openRouterKey.trimmingCharacters(in: t).isEmpty
             || !geminiKey.trimmingCharacters(in: t).isEmpty || !pollinationsKey.trimmingCharacters(in: t).isEmpty
-            || !claudeKey.trimmingCharacters(in: t).isEmpty || keyless
+            || !claudeKey.trimmingCharacters(in: t).isEmpty || !llm7Key.trimmingCharacters(in: t).isEmpty || keyless
+    }
+    /// Есть ли ИИ, который умеет читать снимок экрана. Pollinations без ключа картинки не принимает (лимит 16 000 символов).
+    var hasVision: Bool {
+        let t = CharacterSet.whitespacesAndNewlines
+        return [groqKey, geminiKey, pollinationsKey, openRouterKey, claudeKey, llm7Key]
+            .contains { !$0.trimmingCharacters(in: t).isEmpty }
     }
     var isEmpty: Bool { self == Settings() }
 

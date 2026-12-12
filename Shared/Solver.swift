@@ -50,6 +50,7 @@ final class Solver {
     private var gemKey: String { clean(s.geminiKey) }
     private var pxKey: String { clean(s.pollinationsKey) }
     private var anKey: String { clean(s.claudeKey) }
+    private var l7Key: String { clean(s.llm7Key).isEmpty ? "unused" : clean(s.llm7Key) }
 
     static let readPrompt = """
     Ты внимательно читаешь снимок экрана ученика. Твоя задача — НЕ решать, а точно переписать задание. Определи, видна ли учебная задача. Если задач несколько — возьми ту, что выделена или открыта крупнее всего.
@@ -93,7 +94,7 @@ final class Solver {
         case "px:": return "ChatGPT (Pollinations)"
         case "an:": return "Claude"
         case "or:": return "OpenRouter"
-        case "l7:": return "LLM7 (без ключа)"
+        case "l7:": return "LLM7"
         default: return "Pollinations (без ключа)"
         }
     }
@@ -200,7 +201,7 @@ final class Solver {
             ("px:", has(s.pollinationsKey), "нет ключа"),
             ("an:", has(s.claudeKey), "нет ключа (платный)"),
             ("or:", has(s.openRouterKey), "нет ключа"),
-            ("l7:", s.keyless, "выключено"),
+            ("l7:", s.keyless || has(s.llm7Key), "нет токена"),
             ("pl:", s.keyless, "выключено"),
         ]
         let f = DateFormatter(); f.dateFormat = "HH:mm"
@@ -315,14 +316,14 @@ final class Solver {
         return ["gm:" + (best.first ?? "gemini-flash-latest")]
     }
 
-    /// LLM7: без ключа, ~30 запросов в минуту. Список моделей меняется — берём лучшие по предпочтению.
+    /// LLM7: бесплатный токен с token.llm7.io (без него с 2026 г. многие модели отвечают 401). Список моделей меняется.
     private func llm7Models(vision: Bool) async -> [String] {
-        guard s.keyless else { return [] }
+        guard s.keyless || l7Key != "unused" else { return [] }
         var ids: [String] = []
         if let d = Self.cached("l7") as? [[String: Any]] {
             ids = Self.l7ids(d, vision: vision)
         } else {
-            let j = await getJSON("https://api.llm7.io/v1/models", key: "unused")
+            let j = await getJSON("https://api.llm7.io/v1/models", key: l7Key)
             let rows = ((j as? [String: Any])?["data"] as? [[String: Any]]) ?? (j as? [[String: Any]]) ?? []
             if !rows.isEmpty { Self.store("l7", rows) }
             ids = Self.l7ids(rows, vision: vision)
@@ -340,9 +341,30 @@ final class Solver {
         return sorted.prefix(3).map { "l7:" + $0 }
     }
 
+    /// ChatGPT через ключ Pollinations: берём актуальные GPT из списка моделей аккаунта.
+    private func pollinationsModels() async -> [String] {
+        guard !pxKey.isEmpty else { return [] }
+        var ids: [String] = []
+        if let d = Self.cached("px") as? [String] { ids = d }
+        else {
+            let j = await getJSON("https://gen.pollinations.ai/v1/models", key: pxKey)
+            let rows = ((j as? [String: Any])?["data"] as? [[String: Any]]) ?? (j as? [[String: Any]]) ?? []
+            ids = rows.compactMap { ($0["id"] as? String) ?? ($0["name"] as? String) }
+            if !ids.isEmpty { Self.store("px", ids) }
+        }
+        let gpt = ids.filter { i in
+            let l = i.lowercased()
+            return (l.contains("gpt") || l == "openai" || l == "openai-large") && !l.contains("astra") && !l.contains("audio")
+                && !l.contains("image") && !l.contains("realtime")
+        }
+        let pref = ["terra", "luna", "openai-large", "gpt-5", "nano", "openai"]
+        let best = gpt.sorted { rank($0, pref) < rank($1, pref) }.prefix(3).map { "px:" + $0 }
+        return best.isEmpty ? ["px:openai/gpt-6.1-terra", "px:openai/gpt-5.6-luna", "px:openai"] : Array(best)
+    }
+
     private static func l7ids(_ rows: [[String: Any]], vision: Bool) -> [String] {
         let bad = ["embed", "tts", "whisper", "image", "audio", "moderation", "voxtral", "flux", "krea", "chroma",
-                   "claude", "anthropic", "gemini", "z-image", "banana"]
+                   "claude", "anthropic", "gemini", "z-image", "banana", "codex"]
         return rows.compactMap { m -> String? in
             guard let id = m["id"] as? String else { return nil }
             let l = id.lowercased()
@@ -372,7 +394,7 @@ final class Solver {
         let gm = await geminiModel()
         let pl = s.keyless ? ["pl:openai"] : []
         // ChatGPT через бесплатный ключ Pollinations (ежедневные кредиты) и Claude по своему ключу
-        let px = pxKey.isEmpty ? [] : ["px:openai/gpt-6.1-terra", "px:openai/gpt-5.6-luna", "px:openai/gpt-5.4-nano"]
+        let px = await pollinationsModels()
         let an = anKey.isEmpty ? [] : ["an:claude-sonnet-5-5", "an:claude-haiku-5-5"]
         var out: [String] = []
         switch role {
@@ -381,7 +403,7 @@ final class Solver {
             let l7v = await llm7Models(vision: true)
             out.append(contentsOf: gqVision); out.append(contentsOf: gm); out.append(contentsOf: px)
             out.append(contentsOf: an); out.append(contentsOf: orv)
-            out.append(contentsOf: l7v); out.append(contentsOf: pl)
+            out.append(contentsOf: l7v)          // Pollinations без ключа картинки не принимает (413)
         case .solverA:
             let ort = await openRouterModels(vision: false)
             let l7t = await llm7Models(vision: false)
@@ -447,7 +469,7 @@ final class Solver {
             body["max_tokens"] = maxTokens
         case "l7:":
             req = URLRequest(url: URL(string: "https://api.llm7.io/v1/chat/completions")!)
-            req.setValue("Bearer unused", forHTTPHeaderField: "Authorization")
+            req.setValue("Bearer \(l7Key)", forHTTPHeaderField: "Authorization")
             body["max_tokens"] = maxTokens
         default: // pl: — Pollinations, ~1 запрос в 15 с
             req = URLRequest(url: URL(string: "https://text.pollinations.ai/openai")!)
@@ -460,7 +482,7 @@ final class Solver {
         req.httpMethod = "POST"
         req.timeoutInterval = max(8, min(maxTokens > 4000 ? 45 : 35, timeLeft))
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("FoxfordScanner/1.7 (iPad)", forHTTPHeaderField: "User-Agent")
+        req.setValue("FoxfordScanner/1.8 (iPad)", forHTTPHeaderField: "User-Agent")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let data: Data, resp: URLResponse
