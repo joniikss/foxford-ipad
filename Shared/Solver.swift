@@ -48,6 +48,8 @@ final class Solver {
     private var groqKey: String { clean(s.groqKey) }
     private var orKey: String { clean(s.openRouterKey) }
     private var gemKey: String { clean(s.geminiKey) }
+    private var pxKey: String { clean(s.pollinationsKey) }
+    private var anKey: String { clean(s.claudeKey) }
 
     static let readPrompt = """
     Ты внимательно читаешь снимок экрана ученика. Твоя задача — НЕ решать, а точно переписать задание. Определи, видна ли учебная задача. Если задач несколько — возьми ту, что выделена или открыта крупнее всего.
@@ -88,9 +90,160 @@ final class Solver {
         switch m.prefix(3) {
         case "gq:": return "Groq"
         case "gm:": return "Gemini"
+        case "px:": return "ChatGPT (Pollinations)"
+        case "an:": return "Claude"
         case "or:": return "OpenRouter"
         case "l7:": return "LLM7 (без ключа)"
         default: return "Pollinations (без ключа)"
+        }
+    }
+
+    // MARK: счётчик лимитов (для экрана «Лимиты»)
+    struct Stat {
+        var day = ""
+        var used = 0                 // успешных запросов сегодня
+        var remReq: Int?, limReq: Int?, remTok: Int?, limTok: Int?
+        var reset = ""               // когда восстановятся запросы (как прислал сервис)
+        var model = ""
+        var lastErr = ""
+        var cap: Int?                // OpenRouter: дневной лимит бесплатных моделей
+        var balance: Double?         // Pollinations: остаток кредитов
+    }
+    private static var stats: [String: Stat] = [:]
+    private static var accountsAt = Date.distantPast
+
+    private static func today() -> String {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f.string(from: Date())
+    }
+    /// Вызывать под lock.
+    private static func stat(_ p: String) -> Stat {
+        let d = today()
+        var st = stats[p] ?? Stat()
+        if st.day != d {
+            st.day = d
+            st.used = UserDefaults.standard.integer(forKey: "used.\(p).\(d)")
+            st.remReq = nil; st.limReq = nil; st.remTok = nil; st.limTok = nil
+        }
+        return st
+    }
+
+    private static func record(_ model: String, _ http: HTTPURLResponse?, ok: Bool, err: String = "") {
+        let p = String(model.prefix(3))
+        lock.lock(); defer { lock.unlock() }
+        var st = stat(p)
+        st.model = String(model.dropFirst(3))
+        if ok {
+            st.used += 1
+            st.lastErr = ""
+            UserDefaults.standard.set(st.used, forKey: "used.\(p).\(st.day)")
+        } else if !err.isEmpty { st.lastErr = err }
+        if let h = http {
+            func n(_ k: String) -> Int? {
+                guard let v = h.value(forHTTPHeaderField: k) else { return nil }
+                return Int(v.trimmingCharacters(in: .whitespaces)) ?? Double(v.trimmingCharacters(in: .whitespaces)).map { Int($0) }
+            }
+            let rr = n("x-ratelimit-remaining-requests") ?? n("anthropic-ratelimit-requests-remaining")
+            let lr = n("x-ratelimit-limit-requests") ?? n("anthropic-ratelimit-requests-limit")
+            let rt = n("x-ratelimit-remaining-tokens") ?? n("anthropic-ratelimit-tokens-remaining")
+            let lt = n("x-ratelimit-limit-tokens") ?? n("anthropic-ratelimit-tokens-limit")
+            if let rr { st.remReq = rr; st.limReq = lr }
+            if let rt { st.remTok = rt; st.limTok = lt }
+            if let r = h.value(forHTTPHeaderField: "x-ratelimit-reset-requests") { st.reset = r }
+        }
+        stats[p] = st
+    }
+
+    /// Остаток на аккаунтах, где его можно спросить (не чаще раза в 5 минут).
+    private static func dueAccounts(_ force: Bool) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if Date().timeIntervalSince(accountsAt) < 300 && !force { return false }
+        accountsAt = Date()
+        return true
+    }
+    private static func setAccount(_ p: String, cap: Int? = nil, balance: Double? = nil) {
+        lock.lock(); defer { lock.unlock() }
+        var st = stat(p)
+        if let cap { st.cap = cap }
+        if let balance { st.balance = balance }
+        stats[p] = st
+    }
+
+    static func refreshAccounts(_ s: Settings, force: Bool = false) async {
+        guard dueAccounts(force) else { return }
+        let t = CharacterSet.whitespacesAndNewlines
+        let sess = URLSession(configuration: .ephemeral)
+        func get(_ url: String, _ key: String) async -> [String: Any]? {
+            guard let u = URL(string: url) else { return nil }
+            var r = URLRequest(url: u); r.timeoutInterval = 12
+            r.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            guard let res = try? await sess.data(for: r), (res.1 as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+            return (try? JSONSerialization.jsonObject(with: res.0)) as? [String: Any]
+        }
+        let or = s.openRouterKey.trimmingCharacters(in: t)
+        if !or.isEmpty, let d = (await get("https://openrouter.ai/api/v1/key", or))?["data"] as? [String: Any] {
+            let free = (d["is_free_tier"] as? Bool) ?? true
+            setAccount("or:", cap: free ? 50 : 1000)
+        }
+        let px = s.pollinationsKey.trimmingCharacters(in: t)
+        if !px.isEmpty, let j = await get("https://gen.pollinations.ai/account/balance", px) {
+            let b = (j["balance"] as? Double) ?? (j["pollen"] as? Double)
+            setAccount("px:", balance: b)
+        }
+    }
+
+    /// Таблица для экрана «Лимиты».
+    static func limitRows(_ s: Settings) -> [LimitRow] {
+        let t = CharacterSet.whitespacesAndNewlines
+        func has(_ k: String) -> Bool { !k.trimmingCharacters(in: t).isEmpty }
+        let list: [(String, Bool, String)] = [
+            ("gq:", has(s.groqKey), "нет ключа"),
+            ("gm:", has(s.geminiKey), "нет ключа"),
+            ("px:", has(s.pollinationsKey), "нет ключа"),
+            ("an:", has(s.claudeKey), "нет ключа (платный)"),
+            ("or:", has(s.openRouterKey), "нет ключа"),
+            ("l7:", s.keyless, "выключено"),
+            ("pl:", s.keyless, "выключено"),
+        ]
+        let f = DateFormatter(); f.dateFormat = "HH:mm"
+        let now = Date()
+        lock.lock(); defer { lock.unlock() }
+        return list.map { item -> LimitRow in
+            let (p, on, off) = item
+            let st = stat(p)
+            var row = LimitRow(id: p, name: providerName(p), state: 0, main: "", detail: "", used: st.used, fraction: nil)
+            guard on else { row.state = 2; row.main = off; return row }
+            // остаток
+            if let r = st.remReq, let l = st.limReq, l > 0 {
+                row.main = "Осталось \(r) из \(l) запросов"
+                row.fraction = Double(r) / Double(l)
+            } else if let r = st.remReq {
+                row.main = "Осталось \(r) запросов"
+            } else if let cap = st.cap {
+                let left = max(0, cap - st.used)
+                row.main = "≈ осталось \(left) из \(cap) на сегодня"
+                row.fraction = Double(left) / Double(cap)
+            } else if let b = st.balance {
+                row.main = String(format: "Баланс: %.3f pollen", b)
+            } else {
+                row.main = st.used == 0 ? "Ещё не использовалась сегодня" : "Сервис не сообщает остаток"
+            }
+            var det: [String] = []
+            if !st.model.isEmpty { det.append(st.model) }
+            if let r = st.remTok, let l = st.limTok, l > 0 { det.append("токены: \(r) из \(l) в минуту") }
+            if !st.reset.isEmpty, st.remReq != nil { det.append("восстановление через \(st.reset)") }
+            // паузы
+            if let u = limitedUntil[p], u > now {
+                row.state = 1
+                row.main = "Пауза до \(f.string(from: u))" + (row.main.hasPrefix("Осталось") ? " · \(row.main)" : "")
+            } else {
+                let paused = limitedUntil.filter { $0.key.hasPrefix(p) && $0.key != p && $0.value > now }
+                if !paused.isEmpty {
+                    det.append("на паузе: " + paused.map { "\($0.key.dropFirst(3)) до \(f.string(from: $0.value))" }.joined(separator: ", "))
+                }
+            }
+            if row.state == 0, !st.lastErr.isEmpty { row.state = 3; det.append(st.lastErr) }
+            row.detail = det.joined(separator: " · ")
+            return row
         }
     }
 
@@ -204,27 +357,33 @@ final class Solver {
         let gqBig = groqKey.isEmpty ? [] : ["gq:openai/gpt-oss-120b", "gq:qwen/qwen3.8-27b", "gq:openai/gpt-oss-20b"]
         let gm = await geminiModel()
         let pl = s.keyless ? ["pl:openai"] : []
+        // ChatGPT через бесплатный ключ Pollinations (ежедневные кредиты) и Claude по своему ключу
+        let px = pxKey.isEmpty ? [] : ["px:openai/gpt-6.1-terra", "px:openai/gpt-5.6-luna", "px:openai/gpt-5.4-nano"]
+        let an = anKey.isEmpty ? [] : ["an:claude-sonnet-5-5", "an:claude-haiku-5-5"]
         var out: [String] = []
         switch role {
         case .vision:
             let orv = await openRouterModels(vision: true)
             let l7v = await llm7Models(vision: true)
-            out.append(contentsOf: gqVision); out.append(contentsOf: gm); out.append(contentsOf: orv)
+            out.append(contentsOf: gqVision); out.append(contentsOf: gm); out.append(contentsOf: px)
+            out.append(contentsOf: an); out.append(contentsOf: orv)
             out.append(contentsOf: l7v); out.append(contentsOf: pl)
         case .solverA:
             let ort = await openRouterModels(vision: false)
             let l7t = await llm7Models(vision: false)
-            out.append(contentsOf: gqBig); out.append(contentsOf: gm); out.append(contentsOf: ort)
-            out.append(contentsOf: l7t); out.append(contentsOf: pl)
+            out.append(contentsOf: gqBig); out.append(contentsOf: gm); out.append(contentsOf: px)
+            out.append(contentsOf: ort); out.append(contentsOf: l7t); out.append(contentsOf: pl)
         case .solverB:
             let ort = await openRouterModels(vision: false)
             let l7t = await llm7Models(vision: false)
-            out.append(contentsOf: l7t); out.append(contentsOf: gm); out.append(contentsOf: ort)
+            out.append(contentsOf: an); out.append(contentsOf: l7t); out.append(contentsOf: Array(px.reversed()))
+            out.append(contentsOf: gm); out.append(contentsOf: ort)
             out.append(contentsOf: Array(gqBig.reversed()))
         case .arbiter:
             let ort = await openRouterModels(vision: false)
             let l7t = await llm7Models(vision: false)
-            out.append(contentsOf: Array(gqBig.prefix(1))); out.append(contentsOf: gm); out.append(contentsOf: l7t)
+            out.append(contentsOf: an); out.append(contentsOf: Array(gqBig.prefix(1))); out.append(contentsOf: px)
+            out.append(contentsOf: gm); out.append(contentsOf: l7t)
             out.append(contentsOf: ort); out.append(contentsOf: Array(gqBig.dropFirst())); out.append(contentsOf: pl)
         }
         var seen = Set<String>()
@@ -232,7 +391,8 @@ final class Solver {
     }
 
     // MARK: один запрос
-    private func call(_ model: String, _ messages: [[String: Any]], effort: String?, maxTokens: Int) async throws -> String {
+    /// bare = только модель и сообщения: повтор, если сервис не принял дополнительные параметры.
+    private func call(_ model: String, _ messages: [[String: Any]], effort: String?, maxTokens: Int, bare: Bool = false) async throws -> String {
         let provider = String(model.prefix(3)), name = String(model.dropFirst(3))
         var body: [String: Any] = ["model": name, "messages": messages, "temperature": 0.1]
         var req: URLRequest
@@ -259,6 +419,18 @@ final class Solver {
             req.setValue("Bearer \(orKey)", forHTTPHeaderField: "Authorization")
             req.setValue("Foxford Scanner", forHTTPHeaderField: "X-Title")
             body["max_tokens"] = maxTokens
+        case "px:":
+            // GPT-5/6 не принимают temperature и max_tokens — только max_completion_tokens
+            req = URLRequest(url: URL(string: "https://gen.pollinations.ai/v1/chat/completions")!)
+            req.setValue("Bearer \(pxKey)", forHTTPHeaderField: "Authorization")
+            body["temperature"] = nil
+            body["max_completion_tokens"] = min(8000, maxTokens * 2)
+        case "an:":
+            req = URLRequest(url: URL(string: "https://api.anthropic.com/v1/chat/completions")!)
+            req.setValue("Bearer \(anKey)", forHTTPHeaderField: "Authorization")
+            req.setValue(anKey, forHTTPHeaderField: "x-api-key")
+            req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            body["max_tokens"] = maxTokens
         case "l7:":
             req = URLRequest(url: URL(string: "https://api.llm7.io/v1/chat/completions")!)
             req.setValue("Bearer unused", forHTTPHeaderField: "Authorization")
@@ -267,10 +439,14 @@ final class Solver {
             req = URLRequest(url: URL(string: "https://text.pollinations.ai/openai")!)
             body["referrer"] = "foxford-scanner"
         }
+        if bare {
+            body = ["model": name, "messages": messages]
+            if provider == "an:" { body["max_tokens"] = maxTokens }   // у Claude обязателен
+        }
         req.httpMethod = "POST"
         req.timeoutInterval = max(8, min(maxTokens > 4000 ? 45 : 35, timeLeft))
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("FoxfordScanner/1.5 (iPad)", forHTTPHeaderField: "User-Agent")
+        req.setValue("FoxfordScanner/1.6 (iPad)", forHTTPHeaderField: "User-Agent")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let data: Data, resp: URLResponse
@@ -291,13 +467,24 @@ final class Solver {
         let code = http?.statusCode ?? 0
         let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
             .flatMap { ($0["error"] as? [String: Any])?["message"] as? String } ?? String(decoding: data.prefix(300), as: UTF8.self)
+        if code == 402 && provider == "px:" {                     // бесплатные кредиты на сегодня кончились
+            Self.record(model, http, ok: false, err: "кончились кредиты на сегодня")
+            blockProvider(provider, for: 3 * 3600)
+            onNote?("ChatGPT (Pollinations): кредиты кончились — пауза 3 ч")
+            throw SolverError.limit(3 * 3600)
+        }
         if code == 429 || (code == 403 && msg.lowercased().contains("quota")) {
             let wait = Self.limitWait(model, http, msg)
+            Self.record(model, http, ok: false, err: "лимит")
             block(model, for: wait)
             onNote?("Лимит \(Self.providerName(model)) \(name): ждать \(Int(wait)) с")
             throw SolverError.limit(wait)
         }
-        guard code == 200 else { throw SolverError.http(code, String(msg.prefix(140))) }
+        guard code == 200 else {
+            Self.record(model, http, ok: false, err: "ошибка \(code)")
+            throw SolverError.http(code, String(msg.prefix(140)))
+        }
+        Self.record(model, http, ok: true)
         guard let j = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let ch = (j["choices"] as? [[String: Any]])?.first,
               let content = (ch["message"] as? [String: Any])?["content"] as? String,
@@ -348,11 +535,11 @@ final class Solver {
                     if let obj = Self.json(txt) { return (obj, m) }
                     last = SolverError.badReply
                     block(m, for: 60)
-                } catch SolverError.http(let c, let msg) where c == 400 && effort != nil && m.hasPrefix("gq:") {
-                    // модель не приняла параметр рассуждения — повтор без него
-                    if let txt = try? await call(m, messages, effort: nil, maxTokens: maxTokens), let obj = Self.json(txt) { return (obj, m) }
+                } catch SolverError.http(let c, let msg) where c == 400 || c == 422 {
+                    // сервис не принял какой-то параметр — повтор с самым простым запросом
+                    if let txt = try? await call(m, messages, effort: nil, maxTokens: maxTokens, bare: true), let obj = Self.json(txt) { return (obj, m) }
                     last = SolverError.http(c, msg)
-                    block(m, for: 300)
+                    block(m, for: 1800)
                 } catch {
                     if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
                     last = error

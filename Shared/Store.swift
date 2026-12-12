@@ -60,6 +60,8 @@ struct Settings: Codable, Equatable {
     var groqKey = ""
     var openRouterKey = ""
     var geminiKey = ""          // Google AI Studio — бесплатный ключ
+    var pollinationsKey = ""    // enter.pollinations.ai — бесплатные ежедневные кредиты на ChatGPT (GPT)
+    var claudeKey = ""          // console.anthropic.com — платный, по желанию
     var keyless = true          // LLM7 и Pollinations: ИИ без ключа как запасной вариант
     var tgToken = ""
     var tgChat = ""
@@ -77,6 +79,8 @@ struct Settings: Codable, Equatable {
         groqKey = (try? c.decode(String.self, forKey: .groqKey)) ?? ""
         openRouterKey = (try? c.decode(String.self, forKey: .openRouterKey)) ?? ""
         geminiKey = (try? c.decode(String.self, forKey: .geminiKey)) ?? ""
+        pollinationsKey = (try? c.decode(String.self, forKey: .pollinationsKey)) ?? ""
+        claudeKey = (try? c.decode(String.self, forKey: .claudeKey)) ?? ""
         keyless = (try? c.decode(Bool.self, forKey: .keyless)) ?? true
         tgToken = (try? c.decode(String.self, forKey: .tgToken)) ?? ""
         tgChat = (try? c.decode(String.self, forKey: .tgChat)) ?? ""
@@ -91,7 +95,8 @@ struct Settings: Codable, Equatable {
     var hasSolver: Bool {
         let t = CharacterSet.whitespacesAndNewlines
         return !groqKey.trimmingCharacters(in: t).isEmpty || !openRouterKey.trimmingCharacters(in: t).isEmpty
-            || !geminiKey.trimmingCharacters(in: t).isEmpty || keyless
+            || !geminiKey.trimmingCharacters(in: t).isEmpty || !pollinationsKey.trimmingCharacters(in: t).isEmpty
+            || !claudeKey.trimmingCharacters(in: t).isEmpty || keyless
     }
     var isEmpty: Bool { self == Settings() }
 

@@ -13,7 +13,19 @@ enum LocalLink {
         var hasSettings: Bool
         var log: [String]? = nil      // последние события расширения (для экрана «Диагностика»)
         var frames: Int? = nil        // сколько кадров пришло с начала трансляции
+        var limits: [LimitRow]? = nil // остаток лимитов по каждой нейросети
     }
+}
+
+/// Строка экрана «Лимиты»: одна нейросеть.
+struct LimitRow: Codable, Identifiable, Equatable {
+    var id: String            // префикс провайдера, например "gq:"
+    var name: String
+    var state: Int            // 0 работает, 1 пауза (лимит), 2 нет ключа / выключено, 3 ошибка
+    var main: String          // главное: сколько осталось
+    var detail: String        // модель, сброс, паузы
+    var used: Int             // запросов сегодня
+    var fraction: Double?     // доля оставшегося 0…1, если известна
 }
 
 /// Сервер внутри расширения.
