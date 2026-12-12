@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "1.6"
-    CURRENT_PROJECT_VERSION: "7"
+    MARKETING_VERSION: "1.7"
+    CURRENT_PROJECT_VERSION: "8"
     TARGETED_DEVICE_FAMILY: "1,2"
     CODE_SIGN_STYLE: Manual
 targets:
@@ -36,3 +36,21 @@ targets:
         INFOPLIST_FILE: Broadcast/Info.plist
     dependencies:
       - sdk: ReplayKit.framework
+  FoxfordTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [FoxfordTests.swift, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.foxfordsoft.tests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGNING_ALLOWED: NO
+schemes:
+  FoxfordTests:
+    build:
+      targets:
+        FoxfordTests: [test]
+    test:
+      targets:
+        - FoxfordTests

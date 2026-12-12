@@ -29,6 +29,14 @@ workflows:
           mkdir -p Payload && cp -R "$APP" Payload/
           zip -qry FoxfordScanner.ipa Payload
           ls -la FoxfordScanner.ipa
+      - name: Tests on iPad simulator
+        script: |
+          DEV=$(xcrun simctl list devices available | grep -m1 "iPad" | grep -oE "[0-9A-F]{8}-([0-9A-F]{4}-){3}[0-9A-F]{12}")
+          echo "Simulator: $DEV"
+          xcodebuild test -project FoxfordScanner.xcodeproj -scheme FoxfordTests -destination "id=$DEV" \
+            CODE_SIGNING_ALLOWED=NO > test.log 2>&1 || true
+          grep -E "error:|Test Case .*(passed|failed)|LIVE:|XCTAssert|Executed|TEST (SUCCEEDED|FAILED)" test.log | cut -c1-400 || true
     artifacts:
       - FoxfordScanner.ipa
       - build.log
+      - test.log
