@@ -128,8 +128,9 @@ struct ScannerView: View {
 
     private var live: Bool { model.linked }
     private var statusColor: Color {
-        if model.status.hasPrefix("Ошибка") || model.status.hasPrefix("Нет ни одного") { return Theme.red }
-        if model.status.hasPrefix("Разбираю") || model.status.hasPrefix("Жду настройки") { return Theme.orange }
+        let st = model.status
+        if st.hasPrefix("Ошибка") || st.hasPrefix("Нет ни одного") || st.hasPrefix("ИИ не ответил") { return Theme.red }
+        if ["Разбираю", "Жду настройки", "Читаю", "Спрашиваю", "Решаю", "Ответы разошлись"].contains(where: { st.hasPrefix($0) }) { return Theme.orange }
         return live ? Theme.green : Color.white.opacity(0.4)
     }
 
@@ -182,7 +183,7 @@ struct ScannerView: View {
             // волны вокруг, когда трансляция идёт
             ForEach(0..<3) { i in
                 Circle()
-                    .stroke(Theme.orange.opacity(0.55), lineWidth: 2)
+                    .stroke(Theme.accent.opacity(0.6), lineWidth: 2)
                     .frame(width: 190, height: 190)
                     .scaleEffect(live && breathe ? 1.7 : 1)
                     .opacity(live && breathe ? 0 : (live ? 0.8 : 0))
@@ -192,7 +193,7 @@ struct ScannerView: View {
             // вращающееся кольцо
             Circle()
                 .trim(from: 0, to: 0.72)
-                .stroke(AngularGradient(colors: [Theme.orange, Theme.pink, Theme.violet, Theme.orange], center: .center),
+                .stroke(AngularGradient(colors: [Theme.accent2, Theme.accent, Color(white: 0.35), Theme.accent2], center: .center),
                         style: StrokeStyle(lineWidth: 5, lineCap: .round))
                 .frame(width: 206, height: 206)
                 .rotationEffect(.degrees(spin ? 360 : 0))
@@ -203,17 +204,17 @@ struct ScannerView: View {
                 .overlay(Circle().fill(RadialGradient(colors: [.white.opacity(0.22), .clear], center: .topLeading, startRadius: 0, endRadius: 200)))
                 .overlay(Circle().strokeBorder(.white.opacity(0.35), lineWidth: 1))
                 .frame(width: 186, height: 186)
-                .shadow(color: Theme.orange.opacity(live ? 0.6 : 0.25), radius: live ? 40 : 22)
+                .shadow(color: Theme.accent.opacity(live ? 0.55 : 0.2), radius: live ? 40 : 22)
             VStack(spacing: 8) {
                 ZStack {
-                    Circle().fill(LinearGradient(colors: [Theme.orange, Theme.pink], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    Circle().fill(LinearGradient(colors: live ? [Color(red: 1, green: 0.38, blue: 0.35), Color(red: 0.85, green: 0.2, blue: 0.3)] : [Theme.accent2, Theme.accent], startPoint: .topLeading, endPoint: .bottomTrailing))
                         .frame(width: 74, height: 74)
                         .scaleEffect(live ? (breathe ? 0.92 : 1.05) : 1)
                         .animation(live ? .easeInOut(duration: 1.2).repeatForever(autoreverses: true) : .default, value: breathe)
                     if live {
                         RoundedRectangle(cornerRadius: 6).fill(.white).frame(width: 24, height: 24)
                     } else {
-                        Circle().fill(.white).frame(width: 26, height: 26)
+                        Circle().fill(Color(red: 0.9, green: 0.25, blue: 0.3)).frame(width: 26, height: 26)
                     }
                 }
                 Text(live ? "Идёт сканирование" : "Начать").font(.system(size: 15, weight: .bold, design: .rounded))
@@ -248,7 +249,7 @@ struct ScannerView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Как пользоваться").font(.headline)
             step("record.circle", Theme.orange, "Нажмите круг и «Начать трансляцию». Придёт уведомление «Сканирование включено».")
-            step("doc.text.magnifyingglass", Theme.violet, "Откройте задание в Фоксфорде и подождите 10–30 секунд.")
+            step("doc.text.magnifyingglass", Theme.violet, "Откройте задание в Фоксфорде и подождите 10–40 секунд. Ход работы виден в статусе.")
             step("bell.badge.fill", Theme.pink, "Ответ придёт уведомлением, в Telegram и на iPhone.")
             step("stop.circle", Color(white: 0.45), "Остановить — красный индикатор вверху экрана.")
         }
@@ -378,9 +379,10 @@ struct SettingsView: View {
                     } label: {
                         Label("Сохранить", systemImage: "checkmark.circle.fill").font(.headline)
                             .frame(maxWidth: .infinity).frame(height: 52)
-                            .background(LinearGradient(colors: [Theme.orange, Theme.pink], startPoint: .leading, endPoint: .trailing),
+                            .foregroundStyle(Color(white: 0.1))
+                            .background(LinearGradient(colors: [Theme.accent2, Theme.accent], startPoint: .leading, endPoint: .trailing),
                                         in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                            .shadow(color: Theme.orange.opacity(0.5), radius: 14, y: 6)
+                            .shadow(color: Theme.accent.opacity(0.45), radius: 14, y: 6)
                     }
                     Button {
                         s.save()
@@ -448,7 +450,7 @@ struct SettingsView: View {
             content()
             if let footer { Text(footer).font(.footnote).foregroundStyle(Theme.text2) }
         }
-        .tint(Theme.orange)
+        .tint(Theme.accent)
         .padding(18).frame(maxWidth: .infinity, alignment: .leading)
         .glass(24)
     }

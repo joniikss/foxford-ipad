@@ -1,7 +1,9 @@
 import SwiftUI
 
-// MARK: - Палитра (как в Foxford Soft на компьютере: «Закат» + жидкое стекло)
+// MARK: - Палитра (как в Foxford Soft на компьютере: обои «Графит» + жидкое стекло)
 enum Theme {
+    static let accent = Color(red: 0.62, green: 0.71, blue: 0.92)      // холодный серебристо-синий
+    static let accent2 = Color(red: 0.86, green: 0.89, blue: 0.97)
     static let orange = Color(red: 1.0, green: 0.42, blue: 0.17)
     static let pink = Color(red: 1.0, green: 0.35, blue: 0.63)
     static let violet = Color(red: 0.42, green: 0.25, blue: 0.95)
@@ -11,18 +13,18 @@ enum Theme {
     static let spring = Animation.spring(response: 0.5, dampingFraction: 0.78)
 }
 
-// MARK: - Обои: объёмные шёлковые волны, медленно переливаются
+// MARK: - Обои «Графит»: объёмные шёлковые волны, медленно переливаются
 struct WaveBackground: View {
     private struct Band { let base: Double; let amp: Double; let freq: Double; let phase: Double; let colors: [Color] }
     private static func c(_ hex: UInt32) -> Color {
         Color(red: Double((hex >> 16) & 255) / 255, green: Double((hex >> 8) & 255) / 255, blue: Double(hex & 255) / 255)
     }
     private let bands: [Band] = [
-        Band(base: 0.20, amp: 0.050, freq: 0.90, phase: 0.4, colors: [c(0x2b1470), c(0x5a24a8), c(0x3a167c)]),
-        Band(base: 0.36, amp: 0.060, freq: 0.80, phase: 1.6, colors: [c(0x5d22a6), c(0xb33a9e), c(0x6a1f8a)]),
-        Band(base: 0.52, amp: 0.055, freq: 0.70, phase: 2.7, colors: [c(0xc23d8c), c(0xff6a6a), c(0xa8306f)]),
-        Band(base: 0.68, amp: 0.050, freq: 0.85, phase: 3.9, colors: [c(0xff6f5e), c(0xffa45c), c(0xe2506a)]),
-        Band(base: 0.85, amp: 0.045, freq: 0.75, phase: 5.1, colors: [c(0xffa25e), c(0xffd49a), c(0xff8a63)]),
+        Band(base: 0.22, amp: 0.050, freq: 0.86, phase: 0.7, colors: [c(0x151a24), c(0x232b3a), c(0x181e2a)]),
+        Band(base: 0.38, amp: 0.058, freq: 0.76, phase: 1.9, colors: [c(0x222a38), c(0x36425a), c(0x263044)]),
+        Band(base: 0.54, amp: 0.054, freq: 0.70, phase: 2.9, colors: [c(0x323d52), c(0x4d5b78), c(0x384560)]),
+        Band(base: 0.70, amp: 0.050, freq: 0.80, phase: 4.1, colors: [c(0x46536e), c(0x6b7a98), c(0x4e5c7a)]),
+        Band(base: 0.86, amp: 0.044, freq: 0.72, phase: 5.3, colors: [c(0x6a7896), c(0xa3b0c8), c(0x73819e)]),
     ]
 
     var body: some View {
@@ -31,7 +33,7 @@ struct WaveBackground: View {
             Canvas { ctx, size in
                 let w = size.width, h = size.height
                 ctx.fill(Path(CGRect(origin: .zero, size: size)),
-                         with: .linearGradient(Gradient(colors: [Self.c(0x120a33), Self.c(0x3a1660), Self.c(0x8c2f6e)]),
+                         with: .linearGradient(Gradient(colors: [Self.c(0x07080c), Self.c(0x141821), Self.c(0x232a36)]),
                                                startPoint: .zero, endPoint: CGPoint(x: 0, y: h)))
                 for (i, b) in bands.enumerated() {
                     var p = Path()
@@ -47,14 +49,14 @@ struct WaveBackground: View {
                     p.addLine(to: CGPoint(x: w, y: h))
                     p.closeSubpath()
                     var layer = ctx
-                    layer.addFilter(.shadow(color: .black.opacity(0.45), radius: 24, x: 0, y: -8))
+                    layer.addFilter(.shadow(color: .black.opacity(0.6), radius: 26, x: 0, y: -8))
                     layer.fill(p, with: .linearGradient(Gradient(colors: b.colors),
                                                         startPoint: CGPoint(x: 0, y: h * CGFloat(b.base)),
                                                         endPoint: CGPoint(x: w, y: h * CGFloat(b.base + 0.2))))
                 }
                 let glows: [(Double, Double, Double, Color, Double)] = [
-                    (0.82, 0.08, 0.75, Color(red: 1, green: 0.67, blue: 0.43), 0.45),
-                    (0.08, 0.95, 0.85, Color(red: 0.35, green: 0.31, blue: 1), 0.40),
+                    (0.78, 0.12, 0.75, Color(red: 0.55, green: 0.67, blue: 0.90), 0.20),
+                    (0.15, 0.92, 0.80, Color(red: 0.35, green: 0.43, blue: 0.67), 0.18),
                 ]
                 for g in glows {
                     let r = max(w, h) * CGFloat(g.2)
@@ -63,7 +65,7 @@ struct WaveBackground: View {
                              with: .radialGradient(Gradient(colors: [g.3.opacity(g.4), g.3.opacity(0)]),
                                                    center: center, startRadius: 0, endRadius: r))
                 }
-                ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.black.opacity(0.28)))
+                ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.black.opacity(0.18)))
             }
         }
         .ignoresSafeArea()
@@ -125,7 +127,7 @@ struct FoxLogo: View {
             ctx.fill(nose, with: .color(.white))
         }
         .frame(width: size, height: size)
-        .shadow(color: Theme.orange.opacity(0.55), radius: 12, y: 6)
+        .shadow(color: Theme.accent.opacity(0.5), radius: 12, y: 6)
         .task {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64.random(in: 4_000_000_000...8_000_000_000))
