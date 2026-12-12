@@ -1,0 +1,38 @@
+name: FoxfordScanner
+options:
+  bundleIdPrefix: com.foxfordsoft
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "1.1"
+    CURRENT_PROJECT_VERSION: "2"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    CODE_SIGN_STYLE: Manual
+targets:
+  FoxfordScanner:
+    type: application
+    platform: iOS
+    sources: [App, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.foxfordsoft.scanner
+        CODE_SIGN_ENTITLEMENTS: App/App.entitlements
+        INFOPLIST_FILE: App/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    dependencies:
+      - target: FoxfordBroadcast
+        embed: true
+  FoxfordBroadcast:
+    type: app-extension
+    platform: iOS
+    sources: [Broadcast, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.foxfordsoft.scanner.broadcast
+        CODE_SIGN_ENTITLEMENTS: Broadcast/Broadcast.entitlements
+        INFOPLIST_FILE: Broadcast/Info.plist
+    dependencies:
+      - sdk: ReplayKit.framework
