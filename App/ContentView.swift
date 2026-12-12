@@ -173,8 +173,8 @@ struct ScannerView: View {
                 recordButton
                     .opacity(appeared ? 1 : 0).scaleEffect(appeared ? 1 : 0.85)
                 statusPill
-                if !settings.hasSolver {
-                    Label("Нет ИИ: вставьте ключ Groq или включите «ИИ без ключа» в настройках", systemImage: "exclamationmark.triangle.fill")
+                if !settings.hasVision {
+                    Label("Нет ИИ, который читает экран: вставьте в настройках хотя бы один ключ — Groq, Gemini, Pollinations или LLM7", systemImage: "exclamationmark.triangle.fill")
                         .font(.callout.weight(.semibold)).foregroundStyle(Theme.orange)
                         .padding(14).glass(18)
                 }
@@ -384,9 +384,10 @@ struct SettingsView: View {
                     field("gsk_…", $s.groqKey, secure: true)
                 }
                 card("Запасные ИИ", "sparkles", Theme.violet,
-                     footer: "Кончился лимит у одного — сам берётся следующий. Ключи бесплатные: Gemini — aistudio.google.com/apikey, OpenRouter — openrouter.ai/settings/keys. Groq и Gemini из России работают только с VPN.") {
-                    Toggle("ИИ без ключа (LLM7, Pollinations)", isOn: $s.keyless)
+                     footer: "Кончился лимит у одного — сам берётся следующий. Все ключи бесплатные: Gemini — aistudio.google.com/apikey, OpenRouter — openrouter.ai/settings/keys, LLM7 — token.llm7.io. Groq и Gemini из России работают только с VPN. ИИ без ключа только решает — прочитать экран он не может.") {
+                    Toggle("ИИ без ключа (Pollinations, только решение)", isOn: $s.keyless)
                     field("Ключ Gemini (AIza…)", $s.geminiKey, secure: true)
+                    field("Токен LLM7", $s.llm7Key, secure: true)
                     field("Ключ OpenRouter (sk-or-…)", $s.openRouterKey, secure: true)
                 }
                 card("ChatGPT и Claude", "bubble.left.and.text.bubble.right.fill", Color(red: 0.1, green: 0.65, blue: 0.55),
