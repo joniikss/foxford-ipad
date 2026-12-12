@@ -6,22 +6,30 @@ import UserNotifications
 
 /// Расширение «трансляция экрана»: получает кадры всего экрана iPad, замечает новое задание и разбирает его.
 ///
-/// Важно: ReplayKit присылает кадры только когда экран МЕНЯЕТСЯ. Если страница с заданием
-/// загрузилась и стоит неподвижно, новых кадров нет — поэтому решение «пора разбирать»
-/// принимается по таймеру, на последнем сохранённом кадре.
-/// Память расширения ограничена (~50 МБ): держим только один последний кадр и его подпись 96×54.
+/// Важно:
+/// • ReplayKit присылает кадры только когда экран МЕНЯЕТСЯ. Поэтому каждый кадр запоминается сразу
+///   (иначе последним мог остаться кадр «страница ещё грузится»), а решение «пора разбирать»
+///   принимается по таймеру на последнем кадре.
+/// • Пока открыто само приложение Foxford Scanner, экран не разбираем (там анимация — зря тратились бы лимиты ИИ).
+/// • Если на экране нет задачи (видео, меню) — паузы растут, пока картинка заметно не сменится.
+/// Память расширения ограничена (~50 МБ): держим только один последний кадр и его подпись 160×90.
 final class SampleHandler: RPBroadcastSampleHandler {
     private let ci = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: false])
-    private let W = 96, H = 54
-    private var prev: [UInt8]?                      // подпись предыдущего кадра
+    private let W = 160, H = 90
+    private var prev: [UInt8]?                      // подпись предыдущего обработанного кадра
     private var latestSig: [UInt8]?                 // подпись последнего кадра
-    private var latestPx: CVPixelBuffer?            // последний кадр целиком (один)
+    private var latestPx: CVPixelBuffer?            // последний обработанный кадр
+    private var rawPx: CVPixelBuffer?               // самый свежий кадр от ReplayKit (ещё не обработан)
+    private var rawSeq = 0, sigSeq = 0
     private var done: [UInt8]?                      // кадр, который уже разобран
     private var seen: [[UInt8]] = []                // разобранные задания
     private var changedAt = Date()                  // когда экран последний раз заметно менялся
     private var movingSince: Date?                  // с какого момента экран меняется без остановки
-    private var lastFrame = Date.distantPast
+    private var forcedThisMove = false              // во время этой анимации уже разбирали
+    private var lastSig = Date.distantPast
     private var quietUntil = Date.distantPast
+    private var noTask = 0                          // сколько раз подряд задачи не было
+    private var appPolledAt = Date.distantPast      // приложение Foxford Scanner на экране (оно опрашивает трансляцию)
     private var busy = false
     private var busySince = Date.distantPast
     private var settings = Settings.load()
@@ -38,15 +46,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var lastAlert = Date.distantPast
     private var offlineAlerted: [String: Date] = [:]
 
-    /// Groq/OpenRouter не отвечает — одно уведомление на провайдера раз в 10 минут.
+    /// Groq/Gemini/OpenRouter не отвечает — одно уведомление на сервис раз в 10 минут.
     private func offline(_ provider: String) {
         if let t = offlineAlerted[provider], Date().timeIntervalSince(t) < 600 { return }
         offlineAlerted[provider] = Date()
         note("\(provider) недоступен")
-        guard provider != "GPT без ключа" else { return }
-        let other = settings.keyless || !settings.openRouterKey.isEmpty
+        guard !provider.contains("без ключа") else { return }
+        let other = settings.keyless || !settings.openRouterKey.isEmpty || !settings.geminiKey.isEmpty
         alert("\(provider) не отвечает — включите VPN",
-              other ? "Пока решаю через запасной ИИ, это медленнее." : "Без VPN ответа не будет. Или включите «GPT без ключа» в настройках.",
+              other ? "Пока решаю через запасной ИИ, это медленнее." : "Без VPN ответа не будет. Или включите «ИИ без ключа» в настройках.",
               force: true)
     }
 
@@ -77,7 +85,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     private func apply(_ s: Settings) {
         settings = s
-        solver = Solver(settings: s)
+        let sv = Solver(settings: s)
+        sv.onNote = { [weak self] t in self?.q.async { self?.note(t) } }
+        solver = sv
     }
 
     // MARK: жизненный цикл
@@ -89,13 +99,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
             self?.q.async {
                 guard let self, s != self.settings else { return }
                 self.apply(s)
-                self.say(self.settings.hasSolver ? "Настройки получены — сканирую" : "Нет ни одного ИИ — включите «GPT без ключа» или вставьте ключ")
+                self.say(self.settings.hasSolver ? "Настройки получены — сканирую" : "Нет ни одного ИИ — включите «ИИ без ключа» или вставьте ключ")
             }
         }
         link.snapshot = { [weak self] in
             guard let self else { return LocalLink.Snapshot(status: "", history: [], hasSettings: false) }
-            return self.q.sync {
-                LocalLink.Snapshot(status: self.statusText, history: self.recent, hasSettings: !self.settings.isEmpty,
+            return self.q.sync { () -> LocalLink.Snapshot in
+                self.appPolledAt = Date()
+                return LocalLink.Snapshot(status: self.statusText, history: self.recent, hasSettings: !self.settings.isEmpty,
                                    log: self.log, frames: self.frames)
             }
         }
@@ -120,15 +131,25 @@ final class SampleHandler: RPBroadcastSampleHandler {
     override func broadcastFinished() {
         timer?.cancel(); timer = nil
         link.stop()
-        q.sync { latestPx = nil }
+        q.sync { latestPx = nil; rawPx = nil }
         History.setStatus("Сканирование остановлено")
     }
 
     override func processSampleBuffer(_ sb: CMSampleBuffer, with type: RPSampleBufferType) {
-        guard type == .video, Date().timeIntervalSince(lastFrame) > 0.4,
-              let px = CMSampleBufferGetImageBuffer(sb) else { return }
-        lastFrame = Date()
-        q.sync { autoreleasepool { frame(px) } }
+        guard type == .video, let px = CMSampleBufferGetImageBuffer(sb) else { return }
+        q.async {
+            self.rawPx = px                 // каждый кадр запоминаем, даже если обработаем позже
+            self.rawSeq += 1
+            if Date().timeIntervalSince(self.lastSig) > 0.4 { self.pump() }
+        }
+    }
+
+    /// Обработать самый свежий кадр, если он ещё не обработан.
+    private func pump() {
+        guard rawSeq != sigSeq, let px = rawPx else { return }
+        sigSeq = rawSeq
+        lastSig = Date()
+        autoreleasepool { frame(px) }
     }
 
     // MARK: кадры
@@ -143,8 +164,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     private static func diff(_ a: [UInt8], _ b: [UInt8]) -> Int {
+        guard a.count == b.count else { return Int.max / 2 }
         var n = 0
-        for i in 0..<min(a.count, b.count) where abs(Int(a[i]) - Int(b[i])) > 18 { n += 1 }
+        for i in 0..<a.count where abs(Int(a[i]) - Int(b[i])) > 14 { n += 1 }
         return n
     }
 
@@ -155,9 +177,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let sig = signature(CIImage(cvPixelBuffer: px))
         let now = Date()
         // мелочи (мигающий курсор, часы, индикатор записи) не считаем «страница меняется»
-        if let p = prev, Self.diff(sig, p) > 25 {
+        if let p = prev, Self.diff(sig, p) > 40 {
             changedAt = now
-            if movingSince == nil { movingSince = now }
+            if movingSince == nil { movingSince = now; forcedThisMove = false }
         } else {
             movingSince = nil
         }
@@ -169,8 +191,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     /// Решаем, пора ли разбирать экран. Вызывается и на каждый кадр, и по таймеру каждые 0,5 с.
     private func tick() {
+        pump()                                                         // кадр, пришедший между проверками
         let now = Date()
-        if busy && now.timeIntervalSince(busySince) > 150 {          // страховка: решатель завис
+        if busy && now.timeIntervalSince(busySince) > 180 {          // страховка: решатель завис
             busy = false
             say("ИИ не ответил вовремя — пробую ещё раз")
         }
@@ -178,17 +201,26 @@ final class SampleHandler: RPBroadcastSampleHandler {
         if settings.isEmpty && now.timeIntervalSince(startedAt) < 15 { return }
         guard settings.hasSolver else {
             if statusText.hasPrefix("Нет ни одного ИИ") == false {
-                say("Нет ни одного ИИ — включите «GPT без ключа» или вставьте ключ в настройках")
+                say("Нет ни одного ИИ — включите «ИИ без ключа» или вставьте ключ в настройках")
                 alert("Foxford Scanner", "Нет ключа ИИ — откройте приложение и нажмите «Сохранить»", force: true)
             }
             return
         }
+        if now.timeIntervalSince(appPolledAt) < 2.5 {                 // на экране само приложение — не тратим лимиты
+            if !statusText.hasPrefix("Открыт Foxford Scanner") && !statusText.hasPrefix("Готово") {
+                statusText = "Открыт Foxford Scanner — сканирую, когда перейдёте в Фоксфорд"
+                History.setStatus(statusText)
+            }
+            done = nil
+            return
+        }
         if now < quietUntil { return }
-        let newThreshold = 60                                           // ~1% кадра
+        let newThreshold = 70                                           // ~0,5% кадра 160×90: сменился вопрос
         if let d = done, Self.diff(sig, d) < newThreshold { return }    // это мы уже разобрали
         let settled = now.timeIntervalSince(changedAt) >= settings.settleSeconds
-        let animatedTooLong = (movingSince.map { now.timeIntervalSince($0) } ?? 0) > 5   // анимация на странице
+        let animatedTooLong = !forcedThisMove && (movingSince.map { now.timeIntervalSince($0) } ?? 0) > 5
         guard settled || animatedTooLong else { return }
+        if animatedTooLong { forcedThisMove = true }
         if seen.contains(where: { Self.diff(sig, $0) < newThreshold }) { done = sig; return }
         solve(px, sig: sig)
     }
@@ -218,18 +250,23 @@ final class SampleHandler: RPBroadcastSampleHandler {
             do {
                 let r = try await solver.run(jpegBase64: b64)
                 if r.task && !r.answers.isEmpty {
-                    await Notifier.send(r, settings: s)
                     let item = Solved(subject: r.subject, statement: String(r.statement.prefix(400)), answers: r.answers,
                                       seconds: Date().timeIntervalSince(started), checked: r.checked)
                     History.add(item)
                     self?.q.async {
                         guard let self else { return }
+                        self.noTask = 0
                         self.recent.insert(item, at: 0)
                         if self.recent.count > 30 { self.recent.removeLast() }
                         self.say("Готово за \(Int(Date().timeIntervalSince(started))) с — жду следующее задание")
                     }
+                    await Notifier.send(r, settings: s)
                 } else {
-                    self?.q.async { self?.say("На экране нет задачи — жду") }
+                    self?.q.async {
+                        guard let self else { return }
+                        self.noTask += 1
+                        self.say("На экране нет задачи — жду")
+                    }
                 }
             } catch {
                 ok = false
@@ -245,7 +282,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
                     self.fails = 0
                     self.seen.append(sig)
                     if self.seen.count > 40 { self.seen.removeFirst() }
-                    self.quietUntil = Date().addingTimeInterval(3)
+                    // нет задачи (видео, меню) — пауза растёт: 3, 8, 16, 32, 60 с
+                    self.quietUntil = Date().addingTimeInterval(self.noTask == 0 ? 3 : min(60, 4 * pow(2, Double(self.noTask))))
                 } else {
                     self.fails += 1
                     if self.fails <= 3 { self.done = nil }
