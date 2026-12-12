@@ -42,7 +42,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         note("\(provider) недоступен")
         guard !provider.contains("без ключа") else { return }
         let other = settings.keyless || !settings.openRouterKey.isEmpty || !settings.geminiKey.isEmpty
-            || !settings.pollinationsKey.isEmpty || !settings.claudeKey.isEmpty
+            || !settings.pollinationsKey.isEmpty || !settings.claudeKey.isEmpty || !settings.llm7Key.isEmpty
         alert("\(provider) не отвечает — включите VPN",
               other ? "Пока решаю через запасной ИИ, это медленнее." : "Без VPN ответа не будет. Или включите «ИИ без ключа» в настройках.",
               force: true)
