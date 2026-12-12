@@ -16,25 +16,13 @@ import UserNotifications
 final class SampleHandler: RPBroadcastSampleHandler {
     private let ci = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: false])
     private let W = 160, H = 90
-    private var prev: [UInt8]?                      // подпись предыдущего обработанного кадра
-    private var latestSig: [UInt8]?                 // подпись последнего кадра
+    private var gate = ScanGate()                   // когда разбирать (логика проверена тестами)
     private var latestPx: CVPixelBuffer?            // последний обработанный кадр
     private var rawPx: CVPixelBuffer?               // самый свежий кадр от ReplayKit (ещё не обработан)
     private var rawSeq = 0, sigSeq = 0
-    private var done: [UInt8]?                      // кадр, который уже разобран
-    private var seen: [[UInt8]] = []                // разобранные задания
-    private var changedAt = Date()                  // когда экран последний раз заметно менялся
-    private var movingSince: Date?                  // с какого момента экран меняется без остановки
-    private var forcedThisMove = false              // во время этой анимации уже разбирали
     private var lastSig = Date.distantPast
-    private var quietUntil = Date.distantPast
-    private var noTask = 0                          // сколько раз подряд задачи не было
-    private var appPolledAt = Date.distantPast      // приложение Foxford Scanner на экране (оно опрашивает трансляцию)
-    private var busy = false
-    private var busySince = Date.distantPast
     private var settings = Settings.load()
     private var solver: Solver?
-    private var fails = 0
     private var frames = 0
     private let q = DispatchQueue(label: "foxford.scan")
     private var timer: DispatchSourceTimer?
@@ -63,6 +51,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     // MARK: статус, журнал, уведомления
 
     private func say(_ text: String) {
+        guard text != statusText else { return }
         statusText = text
         History.setStatus(text)
         note(text)
@@ -87,8 +76,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     private func apply(_ s: Settings) {
         settings = s
+        gate.settleSeconds = s.settleSeconds
         let sv = Solver(settings: s)
         sv.onNote = { [weak self] t in self?.q.async { self?.note(t) } }
+        sv.progress = { [weak self] text in self?.q.async { self?.statusText = text; History.setStatus(text) } }
+        sv.onOffline = { [weak self] name in self?.q.async { self?.offline(name) } }
         solver = sv
         accountsAt = Date()
         Task { await Solver.refreshAccounts(s, force: true) }
@@ -98,7 +90,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         startedAt = Date()
-        apply(Settings.load())
+        q.sync { apply(Settings.load()) }
         link.onSettings = { [weak self] s in
             self?.q.async {
                 guard let self, s != self.settings else { return }
@@ -106,11 +98,17 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 self.say(self.settings.hasSolver ? "Настройки получены — сканирую" : "Нет ни одного ИИ — включите «ИИ без ключа» или вставьте ключ")
             }
         }
+        // приложение само сообщает, на весь ли экран оно открыто (fg=1) — только тогда сканирование ждёт
+        link.onPoll = { [weak self] fg in
+            self?.q.async {
+                guard let self else { return }
+                if fg { self.gate.appVisible(at: Date()) } else { self.gate.appHidden() }
+            }
+        }
         link.snapshot = { [weak self] in
             guard let self else { return LocalLink.Snapshot(status: "", history: [], hasSettings: false) }
             return self.q.sync { () -> LocalLink.Snapshot in
-                self.appPolledAt = Date()
-                return LocalLink.Snapshot(status: self.statusText, history: self.recent, hasSettings: !self.settings.isEmpty,
+                LocalLink.Snapshot(status: self.statusText, history: self.recent, hasSettings: !self.settings.isEmpty,
                                    log: self.log, frames: self.frames, limits: Solver.limitRows(self.settings))
             }
         }
@@ -123,11 +121,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         timer = t
 
         q.async {
-            if self.settings.isEmpty {
-                self.say("Жду настройки от приложения (до 15 с)…")
-            } else {
-                self.say("Сканирую экран")
-            }
+            self.say(self.settings.isEmpty ? "Жду настройки от приложения (до 15 с)…" : "Сканирую экран")
             self.alert("Foxford Scanner", "Сканирование включено — откройте задание в Фоксфорде", force: true)
         }
     }
@@ -153,10 +147,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard rawSeq != sigSeq, let px = rawPx else { return }
         sigSeq = rawSeq
         lastSig = Date()
-        autoreleasepool { frame(px) }
+        autoreleasepool {
+            frames += 1
+            if frames == 1 { note("Первый кадр получен") }
+            gate.frame(signature(CIImage(cvPixelBuffer: px)), at: Date())
+            latestPx = px
+        }
     }
-
-    // MARK: кадры
 
     private func signature(_ img: CIImage) -> [UInt8] {
         let e = img.extent
@@ -167,33 +164,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
         return buf
     }
 
-    private static func diff(_ a: [UInt8], _ b: [UInt8]) -> Int {
-        guard a.count == b.count else { return Int.max / 2 }
-        var n = 0
-        for i in 0..<a.count where abs(Int(a[i]) - Int(b[i])) > 14 { n += 1 }
-        return n
-    }
+    // MARK: решение «пора разбирать» — каждые 0,5 с
 
-    /// Новый кадр: запомнить и отметить, двигается ли экран.
-    private func frame(_ px: CVPixelBuffer) {
-        frames += 1
-        if frames == 1 { note("Первый кадр получен") }
-        let sig = signature(CIImage(cvPixelBuffer: px))
-        let now = Date()
-        // мелочи (мигающий курсор, часы, индикатор записи) не считаем «страница меняется»
-        if let p = prev, Self.diff(sig, p) > 40 {
-            changedAt = now
-            if movingSince == nil { movingSince = now; forcedThisMove = false }
-        } else {
-            movingSince = nil
-        }
-        prev = sig
-        latestSig = sig
-        latestPx = px
-        tick()
-    }
-
-    /// Решаем, пора ли разбирать экран. Вызывается и на каждый кадр, и по таймеру каждые 0,5 с.
     private func tick() {
         pump()                                                         // кадр, пришедший между проверками
         let now = Date()
@@ -202,36 +174,27 @@ final class SampleHandler: RPBroadcastSampleHandler {
             let s = settings
             Task { await Solver.refreshAccounts(s) }
         }
-        if busy && now.timeIntervalSince(busySince) > 180 {          // страховка: решатель завис
-            busy = false
-            say("ИИ не ответил вовремя — пробую ещё раз")
-        }
-        guard !busy, let sig = latestSig, let px = latestPx else { return }
         if settings.isEmpty && now.timeIntervalSince(startedAt) < 15 { return }
         guard settings.hasSolver else {
-            if statusText.hasPrefix("Нет ни одного ИИ") == false {
+            if !statusText.hasPrefix("Нет ни одного ИИ") {
                 say("Нет ни одного ИИ — включите «ИИ без ключа» или вставьте ключ в настройках")
                 alert("Foxford Scanner", "Нет ключа ИИ — откройте приложение и нажмите «Сохранить»", force: true)
             }
             return
         }
-        if now.timeIntervalSince(appPolledAt) < 2.5 {                 // на экране само приложение — не тратим лимиты
+        switch gate.decide(at: now) {
+        case .appOnScreen:
             if !statusText.hasPrefix("Открыт Foxford Scanner") && !statusText.hasPrefix("Готово") {
                 statusText = "Открыт Foxford Scanner — сканирую, когда перейдёте в Фоксфорд"
                 History.setStatus(statusText)
             }
-            done = nil
-            return
+        case .timeout:
+            say("ИИ не ответил вовремя — пробую ещё раз")
+        case .solve:
+            if let sig = gate.done, let px = latestPx { solve(px, sig: sig) } else { gate.finished(gate.done ?? [], .failed, at: now) }
+        case .idle:
+            if statusText.hasPrefix("Открыт Foxford Scanner") { say("Сканирую экран — жду задание") }
         }
-        if now < quietUntil { return }
-        let newThreshold = 70                                           // ~0,5% кадра 160×90: сменился вопрос
-        if let d = done, Self.diff(sig, d) < newThreshold { return }    // это мы уже разобрали
-        let settled = now.timeIntervalSince(changedAt) >= settings.settleSeconds
-        let animatedTooLong = !forcedThisMove && (movingSince.map { now.timeIntervalSince($0) } ?? 0) > 5
-        guard settled || animatedTooLong else { return }
-        if animatedTooLong { forcedThisMove = true }
-        if seen.contains(where: { Self.diff(sig, $0) < newThreshold }) { done = sig; return }
-        solve(px, sig: sig)
     }
 
     private func solve(_ px: CVPixelBuffer, sig: [UInt8]) {
@@ -239,67 +202,47 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let e = img.extent
         let k = min(1, 1280 / e.width)
         img = img.transformed(by: CGAffineTransform(scaleX: k, y: k))
-        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+        guard let solver,
+              let cs = CGColorSpace(name: CGColorSpace.sRGB),
               let jpg = ci.jpegRepresentation(of: img, colorSpace: cs,
                                               options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.8]) else {
-            note("Не удалось сжать кадр"); return
+            note("Не удалось подготовить кадр")
+            gate.finished(sig, .failed, at: Date())
+            return
         }
-        guard let solver else { note("Решатель не готов"); return }
-        busy = true
-        busySince = Date()
-        done = sig
         say("Разбираю экран…")
-        solver.progress = { [weak self] text in self?.q.async { self?.statusText = text; History.setStatus(text) } }
-        solver.onOffline = { [weak self] name in self?.q.async { self?.offline(name) } }
         let b64 = jpg.base64EncodedString()
         let started = Date()
         let s = settings
         Task { [weak self] in
-            var ok = true
+            var outcome = ScanGate.Outcome.failed
             do {
                 let r = try await solver.run(jpegBase64: b64)
                 if r.task && !r.answers.isEmpty {
+                    outcome = .answered
                     let item = Solved(subject: r.subject, statement: String(r.statement.prefix(400)), answers: r.answers,
                                       seconds: Date().timeIntervalSince(started), checked: r.checked)
                     History.add(item)
                     self?.q.async {
                         guard let self else { return }
-                        self.noTask = 0
                         self.recent.insert(item, at: 0)
                         if self.recent.count > 30 { self.recent.removeLast() }
                         self.say("Готово за \(Int(Date().timeIntervalSince(started))) с — жду следующее задание")
                     }
                     await Notifier.send(r, settings: s)
                 } else {
-                    self?.q.async {
-                        guard let self else { return }
-                        self.noTask += 1
-                        self.say("На экране нет задачи — жду")
-                    }
+                    outcome = .noTask
+                    self?.q.async { self?.say("На экране нет задачи — жду") }
                 }
             } catch {
-                ok = false
                 let msg = error.localizedDescription
                 self?.q.async {
                     self?.say("Ошибка ИИ: \(msg)")
                     self?.alert("Foxford Scanner — ошибка", msg)
                 }
             }
-            self?.q.async {
-                guard let self else { return }
-                if ok {
-                    self.fails = 0
-                    self.seen.append(sig)
-                    if self.seen.count > 40 { self.seen.removeFirst() }
-                    // нет задачи (видео, меню) — пауза растёт: 3, 8, 16, 32, 60 с
-                    self.quietUntil = Date().addingTimeInterval(self.noTask == 0 ? 3 : min(60, 4 * pow(2, Double(self.noTask))))
-                } else {
-                    self.fails += 1
-                    if self.fails <= 3 { self.done = nil }
-                    self.quietUntil = Date().addingTimeInterval(Double(6 * self.fails))
-                }
-                self.busy = false
-            }
+            let o = outcome
+            self?.q.async { self?.gate.finished(sig, o, at: Date()) }
         }
     }
 }
