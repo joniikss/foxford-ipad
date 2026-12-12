@@ -23,6 +23,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var lastFrame = Date.distantPast
     private var quietUntil = Date.distantPast
     private var busy = false
+    private var busySince = Date.distantPast
     private var settings = Settings.load()
     private var solver: Solver?
     private var fails = 0
@@ -155,8 +156,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     /// Решаем, пора ли разбирать экран. Вызывается и на каждый кадр, и по таймеру каждые 0,5 с.
     private func tick() {
-        guard !busy, let sig = latestSig, let px = latestPx else { return }
         let now = Date()
+        if busy && now.timeIntervalSince(busySince) > 150 {          // страховка: решатель завис
+            busy = false
+            say("ИИ не ответил вовремя — пробую ещё раз")
+        }
+        guard !busy, let sig = latestSig, let px = latestPx else { return }
         if settings.isEmpty && now.timeIntervalSince(startedAt) < 15 { return }
         guard settings.hasSolver else {
             if statusText.hasPrefix("Нет ни одного ИИ") == false {
@@ -187,8 +192,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
         guard let solver else { note("Решатель не готов"); return }
         busy = true
+        busySince = Date()
         done = sig
         say("Разбираю экран…")
+        solver.progress = { [weak self] text in self?.q.async { self?.statusText = text; History.setStatus(text) } }
         let b64 = jpg.base64EncodedString()
         let started = Date()
         let s = settings
