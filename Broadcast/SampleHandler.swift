@@ -36,6 +36,19 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var recent: [Solved] = []
     private var log: [String] = []
     private var lastAlert = Date.distantPast
+    private var offlineAlerted: [String: Date] = [:]
+
+    /// Groq/OpenRouter не отвечает — одно уведомление на провайдера раз в 10 минут.
+    private func offline(_ provider: String) {
+        if let t = offlineAlerted[provider], Date().timeIntervalSince(t) < 600 { return }
+        offlineAlerted[provider] = Date()
+        note("\(provider) недоступен")
+        guard provider != "GPT без ключа" else { return }
+        let other = settings.keyless || !settings.openRouterKey.isEmpty
+        alert("\(provider) не отвечает — включите VPN",
+              other ? "Пока решаю через запасной ИИ, это медленнее." : "Без VPN ответа не будет. Или включите «GPT без ключа» в настройках.",
+              force: true)
+    }
 
     // MARK: статус, журнал, уведомления
 
@@ -196,6 +209,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         done = sig
         say("Разбираю экран…")
         solver.progress = { [weak self] text in self?.q.async { self?.statusText = text; History.setStatus(text) } }
+        solver.onOffline = { [weak self] name in self?.q.async { self?.offline(name) } }
         let b64 = jpg.base64EncodedString()
         let started = Date()
         let s = settings
