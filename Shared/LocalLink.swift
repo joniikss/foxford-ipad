@@ -11,6 +11,8 @@ enum LocalLink {
         var status: String
         var history: [Solved]
         var hasSettings: Bool
+        var log: [String]? = nil      // последние события расширения (для экрана «Диагностика»)
+        var frames: Int? = nil        // сколько кадров пришло с начала трансляции
     }
 }
 
