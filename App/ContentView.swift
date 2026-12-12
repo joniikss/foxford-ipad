@@ -9,7 +9,15 @@ final class LinkModel: ObservableObject {
     @Published var history = History.load()
     @Published var log: [String] = []
     @Published var frames = 0
+    @Published var limits: [LimitRow] = LinkModel.savedLimits()
+    @Published var limitsAt: Date? = UserDefaults.standard.object(forKey: "limitsAt") as? Date
     private var tick = 0
+
+    private static func savedLimits() -> [LimitRow] {
+        guard let d = UserDefaults.standard.data(forKey: "limits"),
+              let l = try? JSONDecoder().decode([LimitRow].self, from: d) else { return [] }
+        return l
+    }
     private var timer: Timer?
 
     init() {
@@ -26,6 +34,14 @@ final class LinkModel: ObservableObject {
             if !st.status.isEmpty { History.setStatus(st.status) }
             log = st.log ?? []
             frames = st.frames ?? 0
+            if let l = st.limits, !l.isEmpty {
+                if l != limits { withAnimation(Theme.spring) { limits = l } }
+                limitsAt = Date()
+                if tick % 10 == 0 {
+                    UserDefaults.standard.set(try? JSONEncoder().encode(l), forKey: "limits")
+                    UserDefaults.standard.set(Date(), forKey: "limitsAt")
+                }
+            }
             if !linked { withAnimation(Theme.spring) { linked = true } }
         } else if linked {
             withAnimation(Theme.spring) { linked = false }
@@ -39,10 +55,10 @@ final class LinkModel: ObservableObject {
 }
 
 enum AppTab: Int, CaseIterable {
-    case scanner, answers, settings
-    var title: String { ["Сканер", "Ответы", "Настройки"][rawValue] }
-    var symbol: String { ["viewfinder", "text.bubble.fill", "gearshape.fill"][rawValue] }
-    var color: Color { [Theme.orange, Theme.violet, Color(white: 0.45)][rawValue] }
+    case scanner, answers, limits, settings
+    var title: String { ["Сканер", "Ответы", "Лимиты", "Настройки"][rawValue] }
+    var symbol: String { ["viewfinder", "text.bubble.fill", "speedometer", "gearshape.fill"][rawValue] }
+    var color: Color { [Theme.orange, Theme.violet, Theme.green, Color(white: 0.45)][rawValue] }
 }
 
 struct ContentView: View {
@@ -57,6 +73,7 @@ struct ContentView: View {
                 switch tab {
                 case .scanner: ScannerView()
                 case .answers: HistoryView()
+                case .limits: LimitsView()
                 case .settings: SettingsView()
                 }
             }
@@ -358,6 +375,11 @@ struct SettingsView: View {
                     field("Ключ Gemini (AIza…)", $s.geminiKey, secure: true)
                     field("Ключ OpenRouter (sk-or-…)", $s.openRouterKey, secure: true)
                 }
+                card("ChatGPT и Claude", "bubble.left.and.text.bubble.right.fill", Color(red: 0.1, green: 0.65, blue: 0.55),
+                     footer: "ChatGPT: бесплатный ключ на enter.pollinations.ai (вход через GitHub) — каждый день даются бесплатные кредиты на модели GPT. Claude: бесплатного API у Anthropic нет, ключ с console.anthropic.com платный — вставляйте, только если он у вас есть.") {
+                    field("Ключ Pollinations для ChatGPT (sk_… или pk_…)", $s.pollinationsKey, secure: true)
+                    field("Ключ Claude (sk-ant-…), по желанию", $s.claudeKey, secure: true)
+                }
                 card("Telegram", "paperplane.fill", Color(red: 0.2, green: 0.6, blue: 1), footer: nil) {
                     Toggle("Отправлять в Telegram", isOn: $s.sendTelegram)
                     field("Токен бота", $s.tgToken, secure: true)
@@ -455,5 +477,101 @@ struct SettingsView: View {
         .tint(Theme.accent)
         .padding(18).frame(maxWidth: .infinity, alignment: .leading)
         .glass(24)
+    }
+}
+
+// MARK: - Лимиты
+struct LimitsView: View {
+    @EnvironmentObject var model: LinkModel
+
+    private func color(_ st: Int) -> Color { [Theme.green, Theme.orange, Color(white: 0.45), Theme.red][min(max(st, 0), 3)] }
+    private func label(_ st: Int) -> String { ["Работает", "Пауза", "Выключено", "Ошибка"][min(max(st, 0), 3)] }
+    private func symbol(_ id: String) -> String {
+        switch id {
+        case "gq:": return "bolt.fill"
+        case "gm:": return "sparkle"
+        case "px:": return "bubble.left.fill"
+        case "an:": return "asterisk"
+        case "or:": return "arrow.triangle.branch"
+        case "l7:": return "key.slash"
+        default: return "leaf.fill"
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Лимиты").font(.system(size: 34, weight: .heavy, design: .rounded))
+                    Group {
+                        if model.linked, model.limitsAt != nil {
+                            Text("Обновляется вживую · сегодня всего \(model.limits.reduce(0) { $0 + $1.used }) запросов")
+                        } else if let at = model.limitsAt {
+                            Text("Данные с последней трансляции · \(at.formatted(date: .abbreviated, time: .shortened))")
+                        } else {
+                            Text("Включите сканирование — счётчики приходят от трансляции")
+                        }
+                    }
+                    .font(.subheadline).foregroundStyle(Theme.text2)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 18)
+
+                if model.limits.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "speedometer").font(.system(size: 44)).foregroundStyle(Theme.green)
+                        Text("Пока нет данных").font(.headline)
+                        Text("Нажмите «Начать» на вкладке «Сканер» — здесь появится, сколько запросов осталось у каждой нейросети.")
+                            .font(.callout).foregroundStyle(Theme.text2).multilineTextAlignment(.center)
+                    }
+                    .padding(30).frame(maxWidth: .infinity).glass(24)
+                }
+
+                ForEach(model.limits) { r in
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 12) {
+                            IconTile(symbol: symbol(r.id), color: color(r.state), size: 30)
+                            Text(r.name).font(.headline)
+                            Spacer()
+                            HStack(spacing: 6) {
+                                PulseDot(color: color(r.state), active: r.state == 0 && model.linked)
+                                Text(label(r.state)).font(.caption.bold())
+                            }
+                            .foregroundStyle(color(r.state))
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(color(r.state).opacity(0.14), in: Capsule())
+                        }
+                        Text(r.main).font(.system(.title3, design: .rounded).weight(.bold))
+                            .contentTransition(.numericText())
+                        if let f = r.fraction {
+                            GeometryReader { g in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(.white.opacity(0.1))
+                                    Capsule()
+                                        .fill(LinearGradient(colors: f < 0.15 ? [Theme.red, Theme.orange] : [Theme.green, Theme.accent],
+                                                             startPoint: .leading, endPoint: .trailing))
+                                        .frame(width: max(6, g.size.width * min(max(f, 0), 1)))
+                                }
+                            }
+                            .frame(height: 8)
+                            .animation(Theme.spring, value: f)
+                        }
+                        HStack {
+                            if r.state != 2 { Text("Сегодня: \(r.used) запр.").font(.footnote.monospacedDigit()) }
+                            if !r.detail.isEmpty { Text(r.detail).font(.footnote).lineLimit(3) }
+                        }
+                        .foregroundStyle(Theme.text2)
+                    }
+                    .padding(18).frame(maxWidth: .infinity, alignment: .leading)
+                    .glass(22)
+                    .opacity(r.state == 2 ? 0.6 : 1)
+                }
+
+                Text("Groq присылает точный остаток после каждого запроса. Gemini и LLM7 остаток не сообщают — видно, сколько запросов сделано сегодня. У OpenRouter бесплатно ~50 запросов в день. «Пауза» — лимит кончился, нейросеть сама включится обратно в указанное время, а пока работают следующие.")
+                    .font(.footnote).foregroundStyle(Theme.text2)
+                    .padding(16).frame(maxWidth: .infinity, alignment: .leading).glass(18)
+            }
+            .padding(24).frame(maxWidth: 700)
+            .frame(maxWidth: .infinity)
+        }
     }
 }
