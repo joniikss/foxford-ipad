@@ -31,6 +31,8 @@ final class Solver {
     let s: Settings
     /// Что сейчас делает решатель — показывается в статусе приложения.
     var progress: ((String) -> Void)?
+    /// Провайдер недоступен по сети (обычно нужен VPN) — для уведомления.
+    var onOffline: ((String) -> Void)?
     private var deadline = Date.distantFuture
     init(settings: Settings) { s = settings }
     private func step(_ t: String) { progress?(t) }
@@ -153,6 +155,7 @@ final class Solver {
             if e.code == .cancelled { throw e }
             // таймаут, нет сети, сайт заблокирован — этот провайдер пропускаем на 5 минут
             blockProvider(provider, for: e.code == .timedOut ? 120 : 300)
+            onOffline?(Self.providerName(model))
             throw SolverError.offline(Self.providerName(model))
         }
         let http = resp as? HTTPURLResponse
@@ -194,7 +197,10 @@ final class Solver {
                     last = error
                     if case SolverError.http(let c, _) = error {
                         if c == 404 { block(m, for: 3600) }                                  // модели больше нет
-                        else if c == 401 || c == 403 { blockProvider(String(m.prefix(3)), for: 1800) } // ключ/страна
+                        else if c == 401 || c == 403 {                                          // ключ/страна
+                            blockProvider(String(m.prefix(3)), for: 1800)
+                            if c == 403 { onOffline?(Self.providerName(m)) }
+                        }
                         else if c == 402 { block(m, for: 1800) }
                         else { block(m, for: 45) }
                     }
