@@ -45,6 +45,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var log: [String] = []
     private var lastAlert = Date.distantPast
     private var offlineAlerted: [String: Date] = [:]
+    private var accountsAt = Date.distantPast       // когда спрашивали остаток на аккаунтах
 
     /// Groq/Gemini/OpenRouter не отвечает — одно уведомление на сервис раз в 10 минут.
     private func offline(_ provider: String) {
@@ -53,6 +54,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         note("\(provider) недоступен")
         guard !provider.contains("без ключа") else { return }
         let other = settings.keyless || !settings.openRouterKey.isEmpty || !settings.geminiKey.isEmpty
+            || !settings.pollinationsKey.isEmpty || !settings.claudeKey.isEmpty
         alert("\(provider) не отвечает — включите VPN",
               other ? "Пока решаю через запасной ИИ, это медленнее." : "Без VPN ответа не будет. Или включите «ИИ без ключа» в настройках.",
               force: true)
@@ -88,6 +90,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let sv = Solver(settings: s)
         sv.onNote = { [weak self] t in self?.q.async { self?.note(t) } }
         solver = sv
+        accountsAt = Date()
+        Task { await Solver.refreshAccounts(s, force: true) }
     }
 
     // MARK: жизненный цикл
@@ -107,7 +111,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             return self.q.sync { () -> LocalLink.Snapshot in
                 self.appPolledAt = Date()
                 return LocalLink.Snapshot(status: self.statusText, history: self.recent, hasSettings: !self.settings.isEmpty,
-                                   log: self.log, frames: self.frames)
+                                   log: self.log, frames: self.frames, limits: Solver.limitRows(self.settings))
             }
         }
         link.start()
@@ -193,6 +197,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private func tick() {
         pump()                                                         // кадр, пришедший между проверками
         let now = Date()
+        if now.timeIntervalSince(accountsAt) > 300 {                   // остаток лимитов раз в 5 минут
+            accountsAt = now
+            let s = settings
+            Task { await Solver.refreshAccounts(s) }
+        }
         if busy && now.timeIntervalSince(busySince) > 180 {          // страховка: решатель завис
             busy = false
             say("ИИ не ответил вовремя — пробую ещё раз")
