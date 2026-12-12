@@ -201,6 +201,23 @@ final class LiveSolverTests: XCTestCase {
         return img.jpegData(compressionQuality: 0.8)!.base64EncodedString()
     }
 
+    /// LLM7 без токена: какие модели ещё отвечают анонимно.
+    func testLLM7Anonymous() async {
+        guard let u = URL(string: "https://api.llm7.io/v1/models"),
+              let res = try? await URLSession.shared.data(from: u),
+              let j = try? JSONSerialization.jsonObject(with: res.0) else { print("LIVE: llm7 models FAIL"); return }
+        let rows = ((j as? [String: Any])?["data"] as? [[String: Any]]) ?? (j as? [[String: Any]]) ?? []
+        let ids = rows.compactMap { $0["id"] as? String }
+        print("LIVE: llm7 models (\(ids.count)):", ids.prefix(40).joined(separator: ", "))
+        let sv = Solver(settings: Settings())
+        for id in ids.filter({ !$0.contains("image") && !$0.contains("tts") && !$0.contains("embed") }).prefix(6) {
+            do {
+                let r = try await sv.ask("l7:" + id, "2+2=? Ответь JSON {\"answers\":[\"число\"]}", deadline: 30)
+                print("LIVE: l7 anon \(id) OK → \(r.prefix(60))")
+            } catch { print("LIVE: l7 anon \(id) FAIL → \(error.localizedDescription.prefix(90))") }
+        }
+    }
+
     func testEachKeylessProvider() async {
         let sv = Solver(settings: Settings())
         var models = await sv.models(.solverB)
